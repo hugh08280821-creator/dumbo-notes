@@ -774,7 +774,7 @@ function endLasso(g: LassoGesture) {
   const xs = g.poly.map((p) => p[0]);
   const ys = g.poly.map((p) => p[1]);
   if (Math.max(...xs) - Math.min(...xs) < 0.01 && Math.max(...ys) - Math.min(...ys) < 0.01) {
-    tapAt(g.pv, g.poly[0]); // a tap with the lasso: offer to paste here
+    if (!downHadUi) tapAt(g.pv, g.poly[0]); // a tap with the lasso: offer to paste here
     return;
   }
   const ids = new Set([
@@ -998,7 +998,7 @@ function endRect(g: RectGesture) {
   g.el.remove();
   const r = rectOf(g);
   if (r[2] < 0.01 && r[3] < 0.01) {
-    tapAt(g.pv, g.start);
+    if (!downHadUi) tapAt(g.pv, g.start);
     return;
   }
   if (r[2] < 0.01 || r[3] < 0.01) return;
@@ -1232,9 +1232,12 @@ function capture(id: number) {
   }
 }
 // A quick finger tap (no scroll) on a page opens the paste menu there.
-let tap: { id: number; x: number; y: number; t: number } | null = null;
+// A tap while a popup is up (selection menu, capture box, paste menu) only closes it.
+let tap: { id: number; x: number; y: number; t: number; hadUi: boolean } | null = null;
+let downHadUi = false;
 
 function onPointerDown(e: PointerEvent) {
+  downHadUi = !!(selection || captureBox || pasteMenu);
   hidePasteMenu();
   if (active) return;
   const target = e.target as Element;
@@ -1249,7 +1252,7 @@ function onPointerDown(e: PointerEvent) {
     return;
   }
   if (e.pointerType === 'touch' && !canDraw(e)) {
-    tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+    tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), hadUi: downHadUi };
     return;
   }
   if (!canDraw(e)) return;
@@ -1288,7 +1291,13 @@ function onPointerUp(e: PointerEvent) {
     const t = tap;
     tap = null;
     const quick = e.type === 'pointerup' && performance.now() - t.t < 400 && Math.hypot(e.clientX - t.x, e.clientY - t.y) < 10;
-    const pv = quick ? pageAt(document.elementFromPoint(e.clientX, e.clientY)) : undefined;
+    if (!quick) return;
+    if (t.hadUi) {
+      clearSelection();
+      clearCapture();
+      return;
+    }
+    const pv = pageAt(document.elementFromPoint(e.clientX, e.clientY));
     if (pv) tapAt(pv, norm(e, pv.el.getBoundingClientRect()));
     return;
   }
