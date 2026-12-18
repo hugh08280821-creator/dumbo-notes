@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Dumbo Notes" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./icon-180.png" />
+    <link rel="icon" type="image/png" href="./icon-192.png" />
+    <title>Dumbo Notes</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="toolbar" id="toolbar">
+        <div class="tb-group tb-left">
+          <span class="brand">Dumbo Notes</span>
+          <button class="tb-btn text" id="btn-open" title="PDF 열기">PDF 열기</button>
+          <span class="doc-name" id="doc-name"></span>
+        </div>
+        <div class="tb-group tb-center">
+          <div class="seg" id="tools">
+            <button class="tool" data-tool="pen" title="펜"></button>
+            <button class="tool" data-tool="highlighter" title="형광펜"></button>
+            <button class="tool" data-tool="eraser" title="지우개"></button>
+          </div>
+          <div class="sep"></div>
+          <div class="swatches" id="swatches"></div>
+          <div class="sep"></div>
+          <div class="sizes" id="sizes"></div>
+          <div class="sep"></div>
+          <button class="tb-btn icon" id="btn-undo" title="실행 취소"></button>
+          <button class="tb-btn icon" id="btn-redo" title="다시 실행"></button>
+        </div>
+        <div class="tb-group tb-right">
+          <button class="tb-btn icon" id="btn-zoom-out" title="축소"></button>
+          <button class="tb-btn text zoom-label" id="btn-zoom-reset" title="폭 맞춤">100%</button>
+          <button class="tb-btn icon" id="btn-zoom-in" title="확대"></button>
+          <div class="sep"></div>
+          <button class="tb-btn icon" id="btn-finger" title="손가락으로도 쓰기"></button>
+          <button class="tb-btn icon" id="btn-export" title="필기 데이터 내보내기 (JSON)"></button>
+        </div>
+      </header>
+      <main id="scroller">
+        <div id="pages"></div>
+        <div id="empty" class="empty" hidden>
+          <p>PDF를 불러오는 중…</p>
+        </div>
+      </main>
+      <footer class="statusbar">
+        <span id="status-pos">아직 필기 없음</span>
+        <span id="status-rate"></span>
+        <span id="status-save"></span>
+      </footer>
+    </div>
+    <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

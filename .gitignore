@@ -1,0 +1,7 @@
+node_modules/
+dist/
+app/public/pdfjs/
+# Never commit notes or PDFs: this repo is public.
+data/
+*.ink.json
+.env*
