@@ -1,0 +1,132 @@
+// Small popover menu and text/confirm dialogs (native prompt() is unreliable in iOS home-screen apps).
+
+export interface MenuItem {
+  label: string;
+  danger?: boolean;
+  fn: () => void;
+}
+
+let menuEl: HTMLDivElement | null = null;
+let menuCleanup: (() => void) | null = null;
+
+export function closeMenu() {
+  menuEl?.remove();
+  menuEl = null;
+  menuCleanup?.();
+  menuCleanup = null;
+}
+
+export function openMenu(anchor: Element, items: MenuItem[], title?: string) {
+  closeMenu();
+  const m = document.createElement('div');
+  m.className = 'menu';
+  if (title) {
+    const t = document.createElement('div');
+    t.className = 'menu-title';
+    t.textContent = title;
+    m.append(t);
+  }
+  for (const it of items) {
+    const b = document.createElement('button');
+    b.textContent = it.label;
+    if (it.danger) b.className = 'danger';
+    b.onclick = (e) => {
+      e.stopPropagation();
+      closeMenu();
+      it.fn();
+    };
+    m.append(b);
+  }
+  document.body.append(m);
+  const r = anchor.getBoundingClientRect();
+  const left = Math.min(Math.max(8, r.right - m.offsetWidth), window.innerWidth - m.offsetWidth - 8);
+  let top = r.bottom + 6;
+  if (top + m.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - m.offsetHeight - 6);
+  m.style.left = `${left}px`;
+  m.style.top = `${top}px`;
+  menuEl = m;
+  const outside = (e: PointerEvent) => {
+    if (!m.contains(e.target as Node)) closeMenu();
+  };
+  setTimeout(() => document.addEventListener('pointerdown', outside, true));
+  menuCleanup = () => document.removeEventListener('pointerdown', outside, true);
+}
+
+function dialog(build: (d: HTMLDialogElement, done: (v: string | null) => void) => void): Promise<string | null> {
+  return new Promise((resolve) => {
+    const d = document.createElement('dialog');
+    d.className = 'dlg';
+    let settled = false;
+    const done = (v: string | null) => {
+      if (settled) return;
+      settled = true;
+      d.close();
+      d.remove();
+      resolve(v);
+    };
+    d.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      done(null);
+    });
+    build(d, done);
+    document.body.append(d);
+    d.showModal();
+  });
+}
+
+function buttons(d: HTMLElement, ok: string, danger: boolean, onOk: () => void, onCancel: () => void) {
+  const row = document.createElement('div');
+  row.className = 'dlg-buttons';
+  const c = document.createElement('button');
+  c.type = 'button';
+  c.textContent = '취소';
+  c.onclick = onCancel;
+  const o = document.createElement('button');
+  o.type = 'submit';
+  o.className = danger ? 'danger' : 'primary';
+  o.textContent = ok;
+  o.onclick = (e) => {
+    e.preventDefault();
+    onOk();
+  };
+  row.append(c, o);
+  d.append(row);
+}
+
+export function askText(title: string, value = '', ok = '확인'): Promise<string | null> {
+  return dialog((d, done) => {
+    const form = document.createElement('form');
+    const h = document.createElement('h2');
+    h.textContent = title;
+    const input = document.createElement('input');
+    input.value = value;
+    input.autocomplete = 'off';
+    const submit = () => {
+      const v = input.value.trim();
+      if (v) done(v);
+    };
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      submit();
+    };
+    form.append(h, input);
+    buttons(form, ok, false, submit, () => done(null));
+    d.append(form);
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    });
+  });
+}
+
+export async function confirmBox(title: string, message: string, ok = '확인', danger = false): Promise<boolean> {
+  const r = await dialog((d, done) => {
+    const h = document.createElement('h2');
+    h.textContent = title;
+    const p = document.createElement('p');
+    p.textContent = message;
+    d.append(h, p);
+    buttons(d, ok, danger, () => done('ok'), () => done(null));
+  });
+  return r === 'ok';
+}

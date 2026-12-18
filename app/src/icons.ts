@@ -18,5 +18,9 @@ export const icons = {
   copy: svg('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>', 18),
   cut: svg('<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M7.8 16.2L18 4M16.2 16.2L6 4"/>', 18),
   trash: svg('<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M9 7V4h6v3"/>', 18),
+  // two panes side by side
+  split: svg('<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M12 4v16"/>'),
+  // books on a shelf
+  library: svg('<path d="M4 19V6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v13"/><path d="M8 19V8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v11"/><path d="M13.2 8.6l1.9-.6a1 1 0 0 1 1.3.6l2.9 9.6"/><path d="M3 19h18"/>', 20),
   paste: svg('<rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V3h6v2"/><path d="M9 11h6M9 15h4"/>', 18),
 };

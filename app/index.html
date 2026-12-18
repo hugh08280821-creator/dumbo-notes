@@ -17,8 +17,7 @@
     <div id="app">
       <header class="toolbar" id="toolbar">
         <div class="tb-group tb-left">
-          <span class="brand">Dumbo Notes</span>
-          <button class="tb-btn text" id="btn-open" title="PDF 열기">PDF 열기</button>
+          <button class="tb-btn text" id="btn-library" title="서재로"></button>
           <span class="doc-name" id="doc-name"></span>
         </div>
         <div class="tb-group tb-center">
@@ -40,23 +39,18 @@
           <button class="tb-btn text zoom-label" id="btn-zoom-reset" title="폭 맞춤">100%</button>
           <button class="tb-btn icon" id="btn-zoom-in" title="확대"></button>
           <div class="sep"></div>
+          <button class="tb-btn icon" id="btn-split" title="나란히 보기"></button>
           <button class="tb-btn icon" id="btn-finger" title="손가락으로도 쓰기"></button>
           <button class="tb-btn icon" id="btn-export" title="필기 데이터 내보내기 (JSON)"></button>
         </div>
       </header>
-      <main id="scroller">
-        <div id="pages"></div>
-        <div id="empty" class="empty" hidden>
-          <p>PDF를 불러오는 중…</p>
-        </div>
-      </main>
+      <div id="workspace" class="workspace"></div>
       <footer class="statusbar">
         <span id="status-pos">아직 필기 없음</span>
         <span id="status-rate"></span>
         <span id="status-save"></span>
       </footer>
     </div>
-    <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

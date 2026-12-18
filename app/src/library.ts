@@ -1,0 +1,452 @@
+// The library (서재): 학기 > 과목 > PDF. Everything lives on this device (IndexedDB):
+//   library      → { semesters, courses, items }
+//   pdf:<id>     → the PDF file
+//   thumb:<id>   → first-page thumbnail with ink (JPEG)
+//   ink:<fp>     → handwriting, keyed by the PDF's fingerprint (see doc.ts)
+import { Doc, renderRegion } from './doc';
+import { newId } from './ink';
+import { kvDel, kvGet, kvSet } from './store';
+import { askText, confirmBox, openMenu, type MenuItem } from './ui';
+
+export interface Semester {
+  id: string;
+  name: string;
+}
+export interface Course {
+  id: string;
+  semesterId: string;
+  name: string;
+}
+export interface Item {
+  id: string;
+  name: string;
+  courseId: string | null; // null = 미분류
+  fp: string; // pdf fingerprint
+  pages: number;
+  added: number;
+  opened: number;
+  thumbAt: number;
+}
+interface Library {
+  v: 1;
+  semesters: Semester[];
+  courses: Course[];
+  items: Item[];
+}
+
+export const lib: Library = { v: 1, semesters: [], courses: [], items: [] };
+
+export async function loadLibrary(): Promise<boolean> {
+  const saved = await kvGet<Library>('library');
+  if (saved) Object.assign(lib, saved);
+  return !!saved;
+}
+export const saveLibrary = () => kvSet('library', lib);
+
+export async function itemPdf(id: string): Promise<ArrayBuffer | null> {
+  const b = await kvGet<Blob>('pdf:' + id);
+  return b ? b.arrayBuffer() : null;
+}
+
+export const itemById = (id: string) => lib.items.find((i) => i.id === id);
+export const courseById = (id: string | null) => lib.courses.find((c) => c.id === id);
+export const semesterById = (id: string) => lib.semesters.find((s) => s.id === id);
+
+export function itemPath(item: Item): string {
+  const c = courseById(item.courseId);
+  if (!c) return '미분류';
+  return `${semesterById(c.semesterId)?.name ?? ''} › ${c.name}`;
+}
+
+/** "2026-2학기" style name for the semester a date falls in (Korean calendar). */
+export function semesterName(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  if (m <= 1) return `${y - 1}-2학기`;
+  if (m <= 7) return `${y}-1학기`;
+  return `${y}-2학기`;
+}
+
+export function addSemester(name: string): Semester {
+  const s = { id: newId(), name };
+  lib.semesters.push(s);
+  return s;
+}
+
+/** Put a PDF in the library. The same PDF twice is not duplicated: the existing one is returned. */
+export async function importPdf(data: ArrayBuffer, name: string, courseId: string | null): Promise<{ item: Item; dup: boolean }> {
+  const id = newId();
+  const doc = await Doc.open(id, name, data);
+  try {
+    const fp = doc.pdf.fingerprints[0] ?? id;
+    const existing = lib.items.find((i) => i.fp === fp);
+    if (existing) return { item: existing, dup: true };
+    const item: Item = { id, name, courseId, fp, pages: doc.pages.length, added: Date.now(), opened: 0, thumbAt: 0 };
+    await kvSet('pdf:' + item.id, new Blob([data], { type: 'application/pdf' }));
+    try {
+      await kvSet('thumb:' + id, await renderRegion(doc, 0, [0, 0, 1, 1], 420, 'image/jpeg', 0.85));
+      item.thumbAt = Date.now();
+    } catch {
+      /* thumbnail is made later, when the PDF is first opened */
+    }
+    lib.items.push(item);
+    await saveLibrary();
+    return { item, dup: false };
+  } finally {
+    await doc.close();
+  }
+}
+
+// ---------- thumbnails ----------
+const thumbUrls = new Map<string, { at: number; url: Promise<string | null> }>();
+
+export async function setThumb(item: Item, blob: Blob) {
+  await kvSet('thumb:' + item.id, blob);
+  item.thumbAt = Date.now();
+  await saveLibrary();
+}
+
+function thumbUrl(item: Item): Promise<string | null> {
+  const c = thumbUrls.get(item.id);
+  if (c && c.at === item.thumbAt) return c.url;
+  c?.url.then((u) => u && URL.revokeObjectURL(u));
+  const url = kvGet<Blob>('thumb:' + item.id).then((b) => (b ? URL.createObjectURL(b) : null));
+  thumbUrls.set(item.id, { at: item.thumbAt, url });
+  return url;
+}
+
+// ---------- screen ----------
+type Sel = { kind: 'recent' } | { kind: 'unfiled' } | { kind: 'course'; id: string };
+let sel: Sel = JSON.parse(localStorage.getItem('dn-lib-sel') || '{"kind":"recent"}');
+const setSel = (s: Sel) => {
+  sel = s;
+  localStorage.setItem('dn-lib-sel', JSON.stringify(s));
+  render();
+};
+
+export interface LibraryOptions {
+  mode: 'browse' | 'pick';
+  onOpen: (item: Item) => void;
+  onImport: (files: File[], courseId: string | null) => void;
+  onCancel?: () => void;
+}
+let opts: LibraryOptions | null = null;
+
+const root = document.createElement('section');
+root.className = 'library';
+root.hidden = true;
+root.innerHTML = `
+  <aside class="lib-side">
+    <div class="lib-brand">Dumbo Notes</div>
+    <nav class="lib-nav"></nav>
+  </aside>
+  <div class="lib-main">
+    <header class="lib-head">
+      <button class="tb-btn text lib-cancel">취소</button>
+      <div class="lib-titles"><h1 class="lib-title"></h1><div class="lib-sub"></div></div>
+      <button class="tb-btn icon lib-more" title="과목 관리">⋯</button>
+      <button class="tb-btn text lib-import">PDF 가져오기</button>
+    </header>
+    <div class="lib-grid"></div>
+  </div>`;
+const q = <T extends HTMLElement>(s: string) => root.querySelector(s) as T;
+const nav = q<HTMLElement>('.lib-nav');
+const grid = q<HTMLDivElement>('.lib-grid');
+const fileInput = document.createElement('input');
+fileInput.type = 'file';
+fileInput.accept = 'application/pdf,.pdf';
+fileInput.multiple = true;
+fileInput.hidden = true;
+root.append(fileInput);
+
+q<HTMLButtonElement>('.lib-import').onclick = () => fileInput.click();
+fileInput.onchange = () => {
+  const files = Array.from(fileInput.files ?? []);
+  fileInput.value = '';
+  if (files.length) opts?.onImport(files, currentCourseId());
+};
+q<HTMLButtonElement>('.lib-cancel').onclick = () => opts?.onCancel?.();
+
+export function mountLibrary(parent: HTMLElement) {
+  parent.append(root);
+}
+
+export function showLibrary(o: LibraryOptions) {
+  opts = o;
+  root.hidden = false;
+  root.classList.toggle('pick', o.mode === 'pick');
+  render();
+}
+export function hideLibrary() {
+  root.hidden = true;
+  opts = null;
+}
+export const libraryVisible = () => !root.hidden;
+export function refreshLibrary() {
+  if (!root.hidden) render();
+}
+
+/** Where a newly imported PDF goes: the course being looked at, else 미분류. */
+export function currentCourseId(): string | null {
+  return sel.kind === 'course' && courseById(sel.id) ? sel.id : null;
+}
+
+const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, 'ko', { numeric: true });
+
+function navButton(label: string, count: number | null, on: boolean, onClick: () => void, cls = '') {
+  const b = document.createElement('button');
+  b.className = `nav-item ${cls}` + (on ? ' on' : '');
+  b.innerHTML = `<span class="nav-label"></span>${count === null ? '' : `<span class="nav-count">${count}</span>`}`;
+  b.querySelector('.nav-label')!.textContent = label;
+  b.onclick = onClick;
+  return b;
+}
+
+function render() {
+  if (sel.kind === 'course' && !courseById(sel.id)) sel = { kind: 'recent' };
+  // sidebar
+  nav.replaceChildren();
+  nav.append(
+    navButton('최근', null, sel.kind === 'recent', () => setSel({ kind: 'recent' }), 'top'),
+    navButton('미분류', lib.items.filter((i) => !courseById(i.courseId)).length, sel.kind === 'unfiled', () => setSel({ kind: 'unfiled' }), 'top'),
+  );
+  const sems = lib.semesters.slice().sort((a, b) => b.name.localeCompare(a.name, 'ko', { numeric: true }));
+  for (const s of sems) {
+    const head = document.createElement('div');
+    head.className = 'nav-sem';
+    const name = document.createElement('span');
+    name.textContent = s.name;
+    const more = document.createElement('button');
+    more.className = 'nav-more';
+    more.textContent = '⋯';
+    more.title = '학기 관리';
+    more.onclick = () => semesterMenu(more, s);
+    head.append(name, more);
+    nav.append(head);
+    for (const c of lib.courses.filter((c) => c.semesterId === s.id).sort(byName)) {
+      nav.append(
+        navButton(c.name, lib.items.filter((i) => i.courseId === c.id).length, sel.kind === 'course' && sel.id === c.id, () =>
+          setSel({ kind: 'course', id: c.id }),
+        ),
+      );
+    }
+    const add = document.createElement('button');
+    add.className = 'nav-add';
+    add.textContent = '+ 과목 추가';
+    add.onclick = () => addCourse(s);
+    nav.append(add);
+  }
+  const addSem = document.createElement('button');
+  addSem.className = 'nav-add sem';
+  addSem.textContent = '+ 학기 추가';
+  addSem.onclick = async () => {
+    const name = await askText('새 학기 이름', semesterName(), '추가');
+    if (!name) return;
+    addSemester(name);
+    await saveLibrary();
+    render();
+  };
+  nav.append(addSem);
+
+  // header
+  const title = q<HTMLHeadingElement>('.lib-title');
+  const sub = q<HTMLDivElement>('.lib-sub');
+  const moreBtn = q<HTMLButtonElement>('.lib-more');
+  let items: Item[];
+  if (sel.kind === 'course') {
+    const c = courseById(sel.id)!;
+    title.textContent = c.name;
+    sub.textContent = semesterById(c.semesterId)?.name ?? '';
+    items = lib.items.filter((i) => i.courseId === c.id).sort(byName);
+    moreBtn.hidden = opts?.mode === 'pick';
+    moreBtn.onclick = () => courseMenu(moreBtn, c);
+  } else if (sel.kind === 'unfiled') {
+    title.textContent = '미분류';
+    sub.textContent = '과목에 넣지 않은 자료';
+    items = lib.items.filter((i) => !courseById(i.courseId)).sort(byName);
+    moreBtn.hidden = true;
+  } else {
+    title.textContent = '최근';
+    sub.textContent = '최근에 열거나 넣은 자료';
+    items = lib.items.slice().sort((a, b) => (b.opened || b.added) - (a.opened || a.added)).slice(0, 40);
+    moreBtn.hidden = true;
+  }
+  if (opts?.mode === 'pick') sub.textContent = '나란히 볼 문서를 고르세요 · ' + sub.textContent;
+
+  // grid
+  grid.replaceChildren();
+  if (!items.length) {
+    const e = document.createElement('div');
+    e.className = 'lib-empty';
+    e.textContent =
+      sel.kind === 'course' ? '아직 자료가 없어요. 「PDF 가져오기」로 강의 PDF를 넣어 보세요.' : '아직 자료가 없어요.';
+    grid.append(e);
+    return;
+  }
+  for (const item of items) grid.append(card(item, sel.kind === 'recent'));
+}
+
+function card(item: Item, showPath: boolean) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  const open = document.createElement('button');
+  open.className = 'card-open';
+  const thumb = document.createElement('div');
+  thumb.className = 'thumb';
+  thumbUrl(item).then((u) => {
+    if (!u) return;
+    const img = document.createElement('img');
+    img.src = u;
+    img.alt = '';
+    thumb.append(img);
+  });
+  const name = document.createElement('div');
+  name.className = 'card-name';
+  name.textContent = item.name;
+  const meta = document.createElement('div');
+  meta.className = 'card-meta';
+  const d = new Date(item.opened || item.added);
+  meta.textContent = `${item.pages}쪽 · ${d.getMonth() + 1}/${d.getDate()}` + (showPath ? ` · ${itemPath(item)}` : '');
+  open.append(thumb, name, meta);
+  open.onclick = () => opts?.onOpen(item);
+  el.append(open);
+  if (opts?.mode === 'browse') {
+    const more = document.createElement('button');
+    more.className = 'card-more';
+    more.textContent = '⋯';
+    more.title = '이름 바꾸기 · 옮기기 · 삭제';
+    more.onclick = () => itemMenu(more, item);
+    el.append(more);
+  }
+  return el;
+}
+
+function itemMenu(anchor: Element, item: Item) {
+  openMenu(anchor, [
+    {
+      label: '이름 바꾸기',
+      fn: async () => {
+        const name = await askText('이름 바꾸기', item.name, '바꾸기');
+        if (!name) return;
+        item.name = name;
+        await saveLibrary();
+        render();
+      },
+    },
+    { label: '다른 과목으로 옮기기', fn: () => moveMenu(anchor, item) },
+    {
+      label: '삭제',
+      danger: true,
+      fn: async () => {
+        const ok = await confirmBox(`‘${item.name}’ 삭제`, 'PDF와 필기가 이 기기에서 지워지고 되돌릴 수 없어요.', '삭제', true);
+        if (!ok) return;
+        lib.items = lib.items.filter((i) => i !== item);
+        await saveLibrary();
+        await Promise.all([kvDel('pdf:' + item.id), kvDel('thumb:' + item.id), kvDel('ink:' + item.fp)]);
+        render();
+      },
+    },
+  ]);
+}
+
+function moveMenu(anchor: Element, item: Item) {
+  const targets: MenuItem[] = [];
+  if (item.courseId) targets.push({ label: '미분류', fn: () => moveTo(item, null) });
+  for (const s of lib.semesters.slice().sort((a, b) => b.name.localeCompare(a.name, 'ko', { numeric: true }))) {
+    for (const c of lib.courses.filter((c) => c.semesterId === s.id).sort(byName)) {
+      if (c.id !== item.courseId) targets.push({ label: `${s.name} › ${c.name}`, fn: () => moveTo(item, c.id) });
+    }
+  }
+  if (!targets.length) targets.push({ label: '먼저 과목을 추가하세요', fn: () => {} });
+  openMenu(anchor, targets, '어디로 옮길까요?');
+}
+
+async function moveTo(item: Item, courseId: string | null) {
+  item.courseId = courseId;
+  await saveLibrary();
+  render();
+}
+
+async function addCourse(s: Semester) {
+  const name = await askText(`${s.name}에 과목 추가`, '', '추가');
+  if (!name) return;
+  const c = { id: newId(), semesterId: s.id, name };
+  lib.courses.push(c);
+  await saveLibrary();
+  setSel({ kind: 'course', id: c.id });
+}
+
+function semesterMenu(anchor: Element, s: Semester) {
+  openMenu(anchor, [
+    { label: '과목 추가', fn: () => addCourse(s) },
+    {
+      label: '학기 이름 바꾸기',
+      fn: async () => {
+        const name = await askText('학기 이름', s.name, '바꾸기');
+        if (!name) return;
+        s.name = name;
+        await saveLibrary();
+        render();
+      },
+    },
+    {
+      label: '학기 삭제',
+      danger: true,
+      fn: async () => {
+        const courses = lib.courses.filter((c) => c.semesterId === s.id);
+        const ok = await confirmBox(
+          `‘${s.name}’ 삭제`,
+          courses.length ? `과목 ${courses.length}개도 함께 지워져요. 안에 있던 자료는 미분류로 옮겨져요.` : '빈 학기를 지워요.',
+          '삭제',
+          true,
+        );
+        if (!ok) return;
+        const ids = new Set(courses.map((c) => c.id));
+        for (const i of lib.items) if (i.courseId && ids.has(i.courseId)) i.courseId = null;
+        lib.courses = lib.courses.filter((c) => !ids.has(c.id));
+        lib.semesters = lib.semesters.filter((x) => x !== s);
+        await saveLibrary();
+        render();
+      },
+    },
+  ]);
+}
+
+function courseMenu(anchor: Element, c: Course) {
+  const moves: MenuItem[] = lib.semesters
+    .filter((s) => s.id !== c.semesterId)
+    .map((s) => ({
+      label: `${s.name}(으)로 옮기기`,
+      fn: async () => {
+        c.semesterId = s.id;
+        await saveLibrary();
+        render();
+      },
+    }));
+  openMenu(anchor, [
+    {
+      label: '과목 이름 바꾸기',
+      fn: async () => {
+        const name = await askText('과목 이름', c.name, '바꾸기');
+        if (!name) return;
+        c.name = name;
+        await saveLibrary();
+        render();
+      },
+    },
+    ...moves,
+    {
+      label: '과목 삭제',
+      danger: true,
+      fn: async () => {
+        const n = lib.items.filter((i) => i.courseId === c.id).length;
+        const ok = await confirmBox(`‘${c.name}’ 삭제`, n ? `안에 있던 자료 ${n}개는 미분류로 옮겨져요.` : '빈 과목을 지워요.', '삭제', true);
+        if (!ok) return;
+        for (const i of lib.items) if (i.courseId === c.id) i.courseId = null;
+        lib.courses = lib.courses.filter((x) => x !== c);
+        await saveLibrary();
+        setSel({ kind: 'recent' });
+      },
+    },
+  ]);
+}

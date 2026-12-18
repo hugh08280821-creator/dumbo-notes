@@ -1,7 +1,6 @@
 import './style.css';
-import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
-import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import type { RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { asset, Doc, renderRegion, type DocPage, type Op, type Snap } from './doc';
 import {
   eraseFromStroke,
   HIGHLIGHT_ALPHA,
@@ -22,12 +21,29 @@ import {
   type Tool,
 } from './ink';
 import { icons } from './icons';
-import { imageBlob, imageURL, putImage } from './images';
+import { imageURL, putImage } from './images';
+import {
+  addSemester,
+  currentCourseId,
+  hideLibrary,
+  importPdf,
+  itemById,
+  itemPdf,
+  lib,
+  libraryVisible,
+  loadLibrary,
+  mountLibrary,
+  refreshLibrary,
+  saveLibrary,
+  semesterName,
+  setThumb,
+  showLibrary,
+  type Item,
+} from './library';
 import { closePalette, HL_PRESETS, openPalette, PEN_PRESETS } from './palette';
-import { kvGet, kvSet, requestPersistence } from './store';
+import { kvDel, kvGet, kvSet, requestPersistence } from './store';
+import { closeMenu } from './ui';
 
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
-const asset = (p: string) => new URL(import.meta.env.BASE_URL + p, location.href).href;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // ---------- settings ----------
@@ -70,65 +86,89 @@ const saveSettings = () => localStorage.setItem('dn-settings2', JSON.stringify(s
 
 // ---------- DOM ----------
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const scroller = $<HTMLElement>('scroller');
-const pagesEl = $<HTMLDivElement>('pages');
+const workspace = $<HTMLElement>('workspace');
 const statusPos = $<HTMLSpanElement>('status-pos');
 const statusRate = $<HTMLSpanElement>('status-rate');
 const statusSave = $<HTMLSpanElement>('status-save');
-const fileInput = $<HTMLInputElement>('file-input');
+Doc.status = (t) => (statusSave.textContent = t);
 
-// ---------- document state ----------
-interface PageView {
-  index: number;
-  wPt: number;
-  hPt: number;
-  H: number; // ink box height in UNITS
+// ---------- one page on screen (a document page shown in one pane) ----------
+const pageOfEl = new WeakMap<Element, PageView>();
+
+class PageView {
   el: HTMLDivElement;
   pdfCanvas: HTMLCanvasElement;
-  detail: HTMLCanvasElement | null;
-  detailKey: string;
+  detail: HTMLCanvasElement | null = null;
+  detailKey = '';
   detailTask?: RenderTask;
   svg: SVGSVGElement;
   imgG: SVGGElement;
   hlG: SVGGElement;
   penG: SVGGElement;
   uiG: SVGGElement;
-  els: Map<string, SVGElement>;
-  built: boolean;
-  visible: boolean;
-  renderedAt: string;
+  els = new Map<string, SVGElement>();
+  built = false;
+  visible = false;
+  renderedAt = '';
   task?: RenderTask;
-  strokes: Stroke[];
-  images: ImageItem[];
+
+  constructor(
+    public viewer: Viewer,
+    public page: DocPage,
+  ) {
+    const el = document.createElement('div');
+    el.className = 'page';
+    this.pdfCanvas = document.createElement('canvas');
+    this.pdfCanvas.className = 'pdf-layer';
+    this.svg = svgEl('svg', { class: 'ink-layer', viewBox: `0 0 ${UNITS} ${page.H}`, preserveAspectRatio: 'none' });
+    this.imgG = svgEl('g');
+    this.hlG = svgEl('g', { opacity: String(HIGHLIGHT_ALPHA) });
+    this.penG = svgEl('g');
+    this.uiG = svgEl('g');
+    this.svg.append(this.imgG, this.hlG, this.penG, this.uiG);
+    const label = document.createElement('span');
+    label.className = 'page-no';
+    label.textContent = String(page.index + 1);
+    el.append(this.pdfCanvas, this.svg, label);
+    this.el = el;
+    pageOfEl.set(el, this);
+  }
+  get doc() {
+    return this.viewer.doc;
+  }
+  get index() {
+    return this.page.index;
+  }
+  get wPt() {
+    return this.page.wPt;
+  }
+  get hPt() {
+    return this.page.hPt;
+  }
+  get H() {
+    return this.page.H;
+  }
+  get strokes() {
+    return this.page.strokes;
+  }
+  set strokes(v: Stroke[]) {
+    this.page.strokes = v;
+  }
+  get images() {
+    return this.page.images;
+  }
+  set images(v: ImageItem[]) {
+    this.page.images = v;
+  }
 }
 
-let loadingTask: ReturnType<typeof pdfjs.getDocument> | null = null;
-let pdfDoc: PDFDocumentProxy | null = null;
-let docKey = '';
-let docName = '';
-let pages: PageView[] = [];
-let zoom = 1;
-const pageCache = new Map<number, Promise<PDFPageProxy>>();
-
-/** Undo works on whole-page snapshots: simple and right for every kind of edit. */
-interface Snap {
-  strokes: Stroke[];
-  images: ImageItem[];
-}
-interface Op {
-  changes: { page: number; before: Snap; after: Snap }[];
-}
 const snap = (pv: PageView): Snap => ({ strokes: pv.strokes.slice(), images: pv.images.slice() });
-let undoStack: Op[] = [];
-let redoStack: Op[] = [];
 
 // ---------- layout ----------
 const dpr = () => Math.min(window.devicePixelRatio || 1, 3);
-const baseWidth = () => Math.max(280, Math.min(scroller.clientWidth - 32, 1400));
-const cssWidth = () => baseWidth() * zoom;
 
 function fullPixelSize(pv: PageView): [number, number] {
-  const w = cssWidth() * dpr();
+  const w = pv.viewer.cssWidth() * dpr();
   return [w, (w * pv.hPt) / pv.wPt];
 }
 
@@ -141,24 +181,6 @@ function basePixelSize(pv: PageView): [number, number] {
     h *= k;
   }
   return [Math.round(w), Math.round(h)];
-}
-
-function layoutPages() {
-  const w = cssWidth();
-  for (const pv of pages) {
-    pv.el.style.width = `${w}px`;
-    pv.el.style.height = `${(w * pv.hPt) / pv.wPt}px`;
-  }
-  $('btn-zoom-reset').textContent = `${Math.round(zoom * 100)}%`;
-}
-
-function getPage(i: number) {
-  let p = pageCache.get(i);
-  if (!p) {
-    p = pdfDoc!.getPage(i + 1);
-    pageCache.set(i, p);
-  }
-  return p;
 }
 
 // ---------- ink (SVG, resolution independent) ----------
@@ -231,13 +253,13 @@ function releasePage(pv: PageView) {
 }
 
 async function renderPage(pv: PageView) {
-  if (!pdfDoc || !pv.visible) return;
+  if (!pv.viewer.alive || !pv.visible) return;
   if (!pv.built) buildInk(pv);
   const [w, h] = basePixelSize(pv);
   const key = `${w}x${h}`;
   if (pv.renderedAt === key || pv.task) return;
-  const page = await getPage(pv.index);
-  if (!pv.visible) return;
+  const page = await pv.doc.getPage(pv.index);
+  if (!pv.visible || !pv.viewer.alive) return;
   // Render into a fresh canvas and swap it in when done, so zooming never flashes white.
   const canvas = document.createElement('canvas');
   canvas.className = 'pdf-layer';
@@ -274,11 +296,11 @@ function dropDetail(pv: PageView) {
  * the page that is on screen again at full sharpness and lay it over the base bitmap.
  */
 async function renderDetail(pv: PageView) {
-  if (!pdfDoc || !pv.visible) return;
+  if (!pv.viewer.alive || !pv.visible) return;
   const [fw, fh] = fullPixelSize(pv);
   if (fw * fh <= MAX_BASE_PIXELS * 1.02) return dropDetail(pv);
   const pr = pv.el.getBoundingClientRect();
-  const sr = scroller.getBoundingClientRect();
+  const sr = pv.viewer.scroller.getBoundingClientRect();
   const left = Math.max(0, sr.left - pr.left);
   const top = Math.max(0, sr.top - pr.top);
   const right = Math.min(pr.width, sr.right - pr.left);
@@ -292,7 +314,7 @@ async function renderDetail(pv: PageView) {
   const key = `${Math.round(fw)}:${px},${py},${w},${h}`;
   if (key === pv.detailKey) return;
   pv.detailTask?.cancel();
-  const page = await getPage(pv.index);
+  const page = await pv.doc.getPage(pv.index);
   const canvas = document.createElement('canvas');
   canvas.className = 'pdf-detail';
   canvas.width = w;
@@ -323,179 +345,535 @@ async function renderDetail(pv: PageView) {
   }
 }
 
-let rerenderTimer = 0;
-function scheduleRerender(delay = 160) {
-  clearTimeout(rerenderTimer);
-  rerenderTimer = window.setTimeout(() => {
-    for (const pv of pages) {
-      if (!pv.visible) continue;
-      renderPage(pv);
-      renderDetail(pv);
-    }
-  }, delay);
-}
+// ---------- a pane showing one document ----------
+const clampZoom = (z: number) => Math.min(4, Math.max(0.5, z));
+type GestureEvt = Event & { scale: number; clientX: number; clientY: number };
 
-const observer = new IntersectionObserver(
-  (entries) => {
-    for (const e of entries) {
-      const pv = pages.find((p) => p.el === e.target);
-      if (!pv) continue;
-      pv.visible = e.isIntersecting;
-      if (pv.visible) renderPage(pv);
-      else releasePage(pv);
-    }
-    scheduleRerender();
-  },
-  { root: scroller, rootMargin: '60% 0px' },
-);
-scroller.addEventListener('scroll', () => scheduleRerender(), { passive: true });
+class Viewer {
+  root: HTMLDivElement;
+  title: HTMLSpanElement;
+  scroller: HTMLElement;
+  pagesEl: HTMLDivElement;
+  views: PageView[] = [];
+  zoom = 1;
+  alive = true;
+  private observer: IntersectionObserver;
+  private ro: ResizeObserver;
+  private rerenderTimer = 0;
+  private lastWidth = 0;
+  private gesture: { fx: number; fy: number } | null = null;
 
-async function openPdf(data: ArrayBuffer, name: string) {
-  await saveNow();
-  clearSelection();
-  observer.disconnect();
-  for (const pv of pages) releasePage(pv);
-  pages = [];
-  pageCache.clear();
-  pagesEl.innerHTML = '';
-  undoStack = [];
-  redoStack = [];
-  updateUndoButtons();
-  await loadingTask?.destroy();
+  constructor(
+    public doc: Doc,
+    public item: Item,
+  ) {
+    this.root = document.createElement('div');
+    this.root.className = 'pane';
+    const head = document.createElement('div');
+    head.className = 'pane-head';
+    this.title = document.createElement('span');
+    this.title.className = 'pane-title';
+    this.title.textContent = item.name;
+    const swap = document.createElement('button');
+    swap.className = 'pane-btn';
+    swap.textContent = '바꾸기';
+    swap.onclick = () => pickFor(this);
+    const close = document.createElement('button');
+    close.className = 'pane-btn';
+    close.textContent = '닫기';
+    close.onclick = () => closePane(this);
+    head.append(this.title, swap, close);
+    this.scroller = document.createElement('main');
+    this.scroller.className = 'scroller';
+    this.pagesEl = document.createElement('div');
+    this.pagesEl.className = 'pages';
+    this.scroller.append(this.pagesEl);
+    this.root.append(head, this.scroller);
 
-  loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(data.slice(0)),
-    cMapUrl: asset('pdfjs/cmaps/'),
-    cMapPacked: true,
-    standardFontDataUrl: asset('pdfjs/standard_fonts/'),
-    wasmUrl: asset('pdfjs/wasm/'),
-    iccUrl: asset('pdfjs/iccs/'),
-  });
-  pdfDoc = await loadingTask.promise;
-  docKey = 'ink:' + (pdfDoc.fingerprints[0] ?? name);
-  docName = name;
-  $('doc-name').textContent = name;
-  document.title = `${name} · Dumbo Notes`;
-
-  // v1 saved a bare stroke list per page; v2 saves { s: strokes, i: images }.
-  const saved = await kvGet<{ pages: Record<number, Stroke[] | { s: Stroke[]; i: ImageItem[] }> }>(docKey);
-  const savedPage = (i: number) => {
-    const p = saved?.pages?.[i];
-    if (!p) return { s: [], i: [] };
-    return Array.isArray(p) ? { s: p, i: [] } : { s: p.s ?? [], i: p.i ?? [] };
-  };
-  const sizes = await Promise.all(
-    Array.from({ length: pdfDoc.numPages }, async (_, i) => {
-      const vp = (await getPage(i)).getViewport({ scale: 1 });
-      return [vp.width, vp.height];
-    }),
-  );
-  pages = sizes.map(([wPt, hPt], index) => {
-    const H = (UNITS * hPt) / wPt;
-    const el = document.createElement('div');
-    el.className = 'page';
-    el.dataset.index = String(index);
-    const pdfCanvas = document.createElement('canvas');
-    pdfCanvas.className = 'pdf-layer';
-    const svg = svgEl('svg', { class: 'ink-layer', viewBox: `0 0 ${UNITS} ${H}`, preserveAspectRatio: 'none' });
-    const imgG = svgEl('g');
-    const hlG = svgEl('g', { opacity: String(HIGHLIGHT_ALPHA) });
-    const penG = svgEl('g');
-    const uiG = svgEl('g');
-    svg.append(imgG, hlG, penG, uiG);
-    const label = document.createElement('span');
-    label.className = 'page-no';
-    label.textContent = String(index + 1);
-    el.append(pdfCanvas, svg, label);
-    pagesEl.append(el);
-    const sp = savedPage(index);
-    return {
-      index, wPt, hPt, H, el, pdfCanvas, detail: null, detailKey: '', svg, imgG, hlG, penG, uiG,
-      els: new Map(), built: false, visible: false, renderedAt: '', strokes: sp.s, images: sp.i,
-    };
-  });
-  layoutPages();
-  scroller.scrollTo(0, 0);
-  for (const pv of pages) observer.observe(pv.el);
-  const total = pages.reduce((n, p) => n + p.strokes.length, 0);
-  statusPos.textContent = total ? `저장된 획 ${total}개를 불러왔어요` : '펜슬로 써보세요';
-}
-
-// ---------- saving: right after every change, one write in flight at a time ----------
-let dirty = false;
-let saving: Promise<void> | null = null;
-async function saveNow(): Promise<void> {
-  if (saving) return saving;
-  if (!dirty || !docKey) return;
-  dirty = false;
-  const data: Record<number, { s: Stroke[]; i: ImageItem[] }> = {};
-  for (const pv of pages) if (pv.strokes.length || pv.images.length) data[pv.index] = { s: pv.strokes, i: pv.images };
-  saving = kvSet(docKey, { v: 2, name: docName, updated: Date.now(), pages: data })
-    .then(() => {
-      statusSave.textContent = '이 기기에 저장됨';
-    })
-    .catch((err: Error) => {
-      dirty = true;
-      statusSave.textContent = '저장 실패: ' + err.message;
-    })
-    .finally(() => {
-      saving = null;
-      if (dirty) saveNow();
+    this.observer = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          const pv = pageOfEl.get(e.target);
+          if (!pv) continue;
+          pv.visible = e.isIntersecting;
+          if (pv.visible) renderPage(pv);
+          else releasePage(pv);
+        }
+        this.scheduleRerender();
+      },
+      { root: this.scroller, rootMargin: '60% 0px' },
+    );
+    this.ro = new ResizeObserver(() => {
+      if (this.scroller.clientWidth === this.lastWidth || !this.views.length) return;
+      this.lastWidth = this.scroller.clientWidth;
+      this.layout();
+      for (const pv of this.views) dropDetail(pv);
+      this.scheduleRerender(120);
     });
-  return saving;
-}
-function scheduleSave() {
-  dirty = true;
-  statusSave.textContent = '저장 중…';
-  saveNow();
-}
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') saveNow();
-});
-window.addEventListener('pagehide', () => saveNow());
+    const sc = this.scroller;
+    sc.addEventListener(
+      'scroll',
+      () => {
+        this.scheduleRerender();
+        hidePasteMenu();
+      },
+      { passive: true },
+    );
+    // Safari (iPad/iPhone) pinch: preview with a CSS transform, re-render when the fingers lift.
+    sc.addEventListener('gesturestart', (ev) => {
+      const e = ev as GestureEvt;
+      e.preventDefault();
+      if (active) return;
+      const r = sc.getBoundingClientRect();
+      this.gesture = { fx: e.clientX - r.left, fy: e.clientY - r.top };
+      this.pagesEl.style.transformOrigin = `${sc.scrollLeft + this.gesture.fx}px ${sc.scrollTop + this.gesture.fy}px`;
+    });
+    sc.addEventListener('gesturechange', (ev) => {
+      const e = ev as GestureEvt;
+      e.preventDefault();
+      if (!this.gesture) return;
+      this.pagesEl.style.transform = `scale(${clampZoom(this.zoom * e.scale) / this.zoom})`;
+    });
+    sc.addEventListener('gestureend', (ev) => {
+      const e = ev as GestureEvt;
+      e.preventDefault();
+      if (!this.gesture) return;
+      this.pagesEl.style.transform = '';
+      this.zoomAt(this.zoom * e.scale, this.gesture.fx, this.gesture.fy);
+      this.gesture = null;
+    });
+    // Laptop: ctrl + wheel / trackpad pinch.
+    sc.addEventListener(
+      'wheel',
+      (e) => {
+        if (!e.ctrlKey) return;
+        e.preventDefault();
+        const r = sc.getBoundingClientRect();
+        this.zoomAt(this.zoom * Math.exp(-e.deltaY * 0.01), e.clientX - r.left, e.clientY - r.top);
+      },
+      { passive: false },
+    );
+  }
 
-// ---------- undo / redo ----------
-function commit(changes: Op['changes']) {
+  /** Build the pages once the pane is in the DOM (its width decides their size). */
+  mount() {
+    this.views = this.doc.pages.map((p) => new PageView(this, p));
+    this.pagesEl.append(...this.views.map((v) => v.el));
+    this.lastWidth = this.scroller.clientWidth;
+    this.layout();
+    for (const pv of this.views) this.observer.observe(pv.el);
+    this.ro.observe(this.scroller);
+  }
+
+  baseWidth() {
+    return Math.max(200, Math.min(this.scroller.clientWidth - 32, 1400));
+  }
+  cssWidth() {
+    return this.baseWidth() * this.zoom;
+  }
+
+  layout() {
+    const w = this.cssWidth();
+    for (const pv of this.views) {
+      pv.el.style.width = `${w}px`;
+      pv.el.style.height = `${(w * pv.hPt) / pv.wPt}px`;
+    }
+    if (this === activeViewer) updateZoomLabel();
+  }
+
+  scheduleRerender(delay = 160) {
+    clearTimeout(this.rerenderTimer);
+    this.rerenderTimer = window.setTimeout(() => {
+      for (const pv of this.views) {
+        if (!pv.visible) continue;
+        renderPage(pv);
+        renderDetail(pv);
+      }
+    }, delay);
+  }
+
+  /** Zoom keeping the content under (fx, fy) — coords inside the scroller — in place. */
+  zoomAt(newZoom: number, fx: number, fy: number) {
+    newZoom = clampZoom(newZoom);
+    const k = newZoom / this.zoom;
+    if (Math.abs(k - 1) < 0.001) return;
+    const sc = this.scroller;
+    const ox = sc.scrollLeft + fx;
+    const oy = sc.scrollTop + fy;
+    this.zoom = newZoom;
+    this.layout();
+    sc.scrollLeft = ox * k - fx;
+    sc.scrollTop = oy * k - fy;
+    for (const pv of this.views) dropDetail(pv);
+    this.scheduleRerender();
+  }
+  zoomCenter(z: number) {
+    this.zoomAt(z, this.scroller.clientWidth / 2, this.scroller.clientHeight / 2);
+  }
+
+  /** Page nearest the middle of this pane (keyboard paste target). */
+  centerPage(): PageView | undefined {
+    const sr = this.scroller.getBoundingClientRect();
+    const cy = sr.top + sr.height / 2;
+    let best: PageView | undefined;
+    let bestD = Infinity;
+    for (const pv of this.views) {
+      if (!pv.visible) continue;
+      const r = pv.el.getBoundingClientRect();
+      const d = cy < r.top ? r.top - cy : cy > r.bottom ? cy - r.bottom : 0;
+      if (d < bestD) {
+        bestD = d;
+        best = pv;
+      }
+    }
+    return best;
+  }
+
+  /** Reading position as a fraction of the document, so it survives other widths and zooms. */
+  get pos() {
+    const sc = this.scroller;
+    return sc.scrollHeight > 0 ? sc.scrollTop / sc.scrollHeight : 0;
+  }
+  set pos(f: number) {
+    this.scroller.scrollTop = f * this.scroller.scrollHeight;
+  }
+
+  destroy() {
+    this.alive = false;
+    this.observer.disconnect();
+    this.ro.disconnect();
+    clearTimeout(this.rerenderTimer);
+    for (const pv of this.views) releasePage(pv);
+    this.root.remove();
+  }
+}
+
+// ---------- open documents and panes ----------
+const docLoads = new Map<string, Promise<Doc>>();
+
+async function acquireDoc(item: Item): Promise<Doc> {
+  let p = docLoads.get(item.id);
+  if (!p) {
+    p = (async () => {
+      const data = await itemPdf(item.id);
+      if (!data) throw new Error('이 기기에 PDF 파일이 없어요');
+      return Doc.open(item.id, item.name, data);
+    })();
+    docLoads.set(item.id, p);
+    p.catch(() => docLoads.delete(item.id));
+  }
+  const doc = await p;
+  doc.users++;
+  return doc;
+}
+
+async function releaseDoc(doc: Doc) {
+  if (--doc.users > 0) return;
+  docLoads.delete(doc.id);
+  if (doc.thumbStale) await makeThumb(doc);
+  await doc.close();
+}
+
+/** Library thumbnail: first page with its handwriting. */
+async function makeThumb(doc: Doc) {
+  const item = itemById(doc.id);
+  if (!item) return;
+  try {
+    const blob = await renderRegion(doc, 0, [0, 0, 1, 1], 420, 'image/jpeg', 0.85);
+    await setThumb(item, blob);
+    doc.thumbStale = false;
+  } catch {
+    /* thumbnail is optional */
+  }
+}
+
+let viewers: Viewer[] = [];
+let activeViewer: Viewer | null = null;
+let ratio = Number(localStorage.getItem('dn-ratio')) || 0.5;
+const divider = document.createElement('div');
+divider.className = 'divider';
+divider.innerHTML = '<span></span>';
+
+const positions: Record<string, number> = JSON.parse(localStorage.getItem('dn-pos') || '{}');
+function rememberPositions() {
+  for (const v of viewers) positions[v.item.id] = v.pos;
+  localStorage.setItem('dn-pos', JSON.stringify(positions));
+}
+function saveSession() {
+  rememberPositions();
+  localStorage.setItem('dn-session', JSON.stringify({ panes: viewers.map((v) => v.item.id) }));
+}
+
+function setActive(v: Viewer | null) {
+  activeViewer = v;
+  for (const x of viewers) x.root.classList.toggle('active', x === v && viewers.length > 1);
+  updateUndoButtons();
+  updateZoomLabel();
+  const name = v?.item.name ?? '';
+  $('doc-name').textContent = viewers.length > 1 ? '' : name;
+  document.title = name ? `${name} · Dumbo Notes` : 'Dumbo Notes';
+}
+
+function layoutPanes() {
+  const split = viewers.length === 2;
+  workspace.classList.toggle('split', split);
+  workspace.classList.toggle('stack', split && window.innerHeight > window.innerWidth);
+  if (split) {
+    viewers[0].root.style.flex = `${ratio} 1 0`;
+    viewers[1].root.style.flex = `${1 - ratio} 1 0`;
+  } else if (viewers[0]) {
+    viewers[0].root.style.flex = '1 1 0';
+  }
+  $('btn-split').classList.toggle('on', split);
+  $('btn-split').title = split ? '한 화면으로 (지금 안 쓰는 쪽 닫기)' : '나란히 보기';
+}
+window.addEventListener('resize', layoutPanes);
+
+/** Open `item` in pane `slot` (0 = left/top, 1 = right/bottom), replacing what was there. */
+async function openInPane(slot: number, item: Item) {
+  showEditor();
+  const loading = document.createElement('div');
+  loading.className = 'pane-loading';
+  loading.textContent = `‘${item.name}’ 여는 중…`;
+  workspace.append(loading);
+  let doc: Doc;
+  try {
+    doc = await acquireDoc(item);
+  } catch (err) {
+    loading.remove();
+    toast('열지 못했어요: ' + (err as Error).message);
+    if (!viewers.length) goLibrary();
+    return;
+  } finally {
+    loading.remove();
+  }
+  clearSelection();
+  clearCapture();
+  rememberPositions();
+  item.opened = Date.now();
+  saveLibrary();
+  const v = new Viewer(doc, item);
+  const old = viewers[slot];
+  if (old) {
+    old.root.replaceWith(v.root);
+    old.destroy();
+    releaseDoc(old.doc);
+  } else if (slot === 0 || !viewers.length) {
+    workspace.prepend(v.root);
+    slot = 0;
+  } else {
+    workspace.append(divider, v.root);
+  }
+  viewers[slot] = v;
+  layoutPanes();
+  v.mount();
+  v.pos = positions[item.id] ?? 0;
+  setActive(v);
+  saveSession();
+  if (!item.thumbAt) makeThumb(doc);
+  const n = doc.strokeCount;
+  statusPos.textContent = n ? `${item.name} · 저장된 획 ${n}개를 불러왔어요` : `${item.name} · 펜슬로 써보세요`;
+}
+
+function closePane(v: Viewer) {
+  if (viewers.length < 2) return goLibrary();
+  clearSelection();
+  clearCapture();
+  rememberPositions();
+  viewers = viewers.filter((x) => x !== v);
+  v.destroy();
+  divider.remove();
+  releaseDoc(v.doc);
+  layoutPanes();
+  setActive(viewers[0]);
+  saveSession();
+}
+
+async function closeAllPanes() {
+  clearSelection();
+  clearCapture();
+  rememberPositions();
+  const old = viewers;
+  viewers = [];
+  divider.remove();
+  setActive(null);
+  for (const v of old) v.destroy();
+  await Promise.all(old.map((v) => releaseDoc(v.doc)));
+}
+
+// Drag the divider to change how much room each side gets.
+divider.addEventListener('pointerdown', (e) => {
+  e.stopPropagation();
+  e.preventDefault();
+  try {
+    divider.setPointerCapture(e.pointerId);
+  } catch {
+    /* pointer already gone */
+  }
+  divider.classList.add('dragging');
+  const move = (ev: PointerEvent) => {
+    const r = workspace.getBoundingClientRect();
+    const stack = workspace.classList.contains('stack');
+    const f = stack ? (ev.clientY - r.top) / r.height : (ev.clientX - r.left) / r.width;
+    ratio = Math.min(0.8, Math.max(0.2, f));
+    layoutPanes();
+  };
+  const up = () => {
+    divider.classList.remove('dragging');
+    divider.removeEventListener('pointermove', move);
+    divider.removeEventListener('pointerup', up);
+    divider.removeEventListener('pointercancel', up);
+    localStorage.setItem('dn-ratio', String(ratio));
+  };
+  divider.addEventListener('pointermove', move);
+  divider.addEventListener('pointerup', up);
+  divider.addEventListener('pointercancel', up);
+});
+divider.addEventListener('dblclick', () => {
+  ratio = 0.5;
+  localStorage.setItem('dn-ratio', '0.5');
+  layoutPanes();
+});
+
+// ---------- screens: library ↔ editor ----------
+function showEditor() {
+  hideLibrary();
+  document.body.classList.remove('in-library');
+}
+
+async function goLibrary() {
+  await closeAllPanes();
+  localStorage.setItem('dn-session', JSON.stringify({ panes: [] }));
+  document.body.classList.add('in-library');
+  document.title = 'Dumbo Notes';
+  showLibrary({
+    mode: 'browse',
+    onOpen: (item) => openInPane(0, item),
+    onImport: (files, courseId) => importFiles(files, courseId, (item) => openInPane(0, item)),
+  });
+}
+
+/** Choose a document for a pane from the library (the same PDF is allowed too). */
+function pickFor(target: Viewer | null) {
+  closeMenu();
+  const slot = target ? viewers.indexOf(target) : 1;
+  showLibrary({
+    mode: 'pick',
+    onOpen: (item) => {
+      hideLibrary();
+      openInPane(slot, item);
+    },
+    onImport: (files, courseId) =>
+      importFiles(files, courseId, (item) => {
+        hideLibrary();
+        openInPane(slot, item);
+      }),
+    onCancel: () => hideLibrary(),
+  });
+}
+
+async function importFiles(files: File[], courseId: string | null, openOne: (item: Item) => void) {
+  const pdfs = files.filter((f) => /pdf$/i.test(f.type || f.name));
+  if (!pdfs.length) return toast('PDF 파일만 넣을 수 있어요');
+  const done: Item[] = [];
+  let dups = 0;
+  for (const [i, f] of pdfs.entries()) {
+    toast(pdfs.length > 1 ? `가져오는 중… (${i + 1}/${pdfs.length})` : '가져오는 중…', 60_000);
+    try {
+      const { item, dup } = await importPdf(await f.arrayBuffer(), f.name.replace(/\.pdf$/i, ''), courseId);
+      if (dup) dups++;
+      done.push(item);
+    } catch (err) {
+      toast(`${f.name}: 열 수 없는 PDF예요 (${(err as Error).message})`);
+      return;
+    }
+  }
+  refreshLibrary();
+  toast(dups ? `${done.length - dups}개 추가 · ${dups}개는 이미 서재에 있어요` : `${done.length}개 가져왔어요`);
+  if (done.length === 1) openOne(done[0]);
+}
+
+let toastTimer = 0;
+function toast(text: string, ms = 2600) {
+  let t = document.querySelector<HTMLDivElement>('.toast');
+  if (!t) {
+    t = document.createElement('div');
+    t.className = 'toast';
+    document.body.append(t);
+  }
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (t!.hidden = true), ms);
+}
+
+const saveAll = () => {
+  rememberPositions();
+  for (const v of viewers) v.doc.save();
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveAll();
+});
+window.addEventListener('pagehide', saveAll);
+
+// ---------- undo / redo (per document) ----------
+/** Re-draw pages of `doc` in every pane except the one that already shows the change. */
+function syncViews(doc: Doc, pageIdx: number[], except: Viewer | null = null) {
+  for (const v of viewers) {
+    if (v.doc !== doc || v === except) continue;
+    for (const i of pageIdx) if (v.views[i]?.built) buildInk(v.views[i]);
+  }
+}
+
+function commit(doc: Doc, changes: Op['changes']) {
   const same = <T>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i]);
   const real = changes.filter((c) => !same(c.before.strokes, c.after.strokes) || !same(c.before.images, c.after.images));
   if (!real.length) return;
-  undoStack.push({ changes: real });
-  if (undoStack.length > 200) undoStack.shift();
-  redoStack = [];
+  doc.undo.push({ changes: real });
+  if (doc.undo.length > 200) doc.undo.shift();
+  doc.redo = [];
+  syncViews(doc, real.map((c) => c.page), activeViewer);
   updateUndoButtons();
-  scheduleSave();
+  doc.changed();
 }
 
-function applySnapshot(op: Op, reverse: boolean) {
+function applySnapshot(doc: Doc, op: Op, reverse: boolean) {
   for (const c of op.changes) {
-    const pv = pages[c.page];
     const s = reverse ? c.before : c.after;
-    pv.strokes = s.strokes.slice();
-    pv.images = s.images.slice();
-    if (pv.built) buildInk(pv);
+    doc.pages[c.page].strokes = s.strokes.slice();
+    doc.pages[c.page].images = s.images.slice();
   }
-  scheduleSave();
+  syncViews(doc, op.changes.map((c) => c.page));
+  doc.changed();
 }
 
 function undo() {
+  const doc = activeViewer?.doc;
+  if (!doc) return;
   clearSelection();
-  const op = undoStack.pop();
+  const op = doc.undo.pop();
   if (!op) return;
-  applySnapshot(op, true);
-  redoStack.push(op);
+  applySnapshot(doc, op, true);
+  doc.redo.push(op);
   updateUndoButtons();
 }
 function redo() {
+  const doc = activeViewer?.doc;
+  if (!doc) return;
   clearSelection();
-  const op = redoStack.pop();
+  const op = doc.redo.pop();
   if (!op) return;
-  applySnapshot(op, false);
-  undoStack.push(op);
+  applySnapshot(doc, op, false);
+  doc.undo.push(op);
   updateUndoButtons();
 }
 function updateUndoButtons() {
-  ($('btn-undo') as HTMLButtonElement).disabled = !undoStack.length;
-  ($('btn-redo') as HTMLButtonElement).disabled = !redoStack.length;
+  const doc = activeViewer?.doc;
+  ($('btn-undo') as HTMLButtonElement).disabled = !doc?.undo.length;
+  ($('btn-redo') as HTMLButtonElement).disabled = !doc?.redo.length;
+}
+function updateZoomLabel() {
+  $('btn-zoom-reset').textContent = `${Math.round((activeViewer?.zoom ?? 1) * 100)}%`;
 }
 
 // ---------- pointer helpers ----------
@@ -516,8 +894,8 @@ function eventsOf(e: PointerEvent): PointerEvent[] {
 
 const r5 = (n: number) => Math.round(n * 1e5) / 1e5;
 const pageAt = (target: EventTarget | null) => {
-  const el = (target as Element | null)?.closest?.<HTMLDivElement>('.page');
-  return el ? pages[Number(el.dataset.index)] : undefined;
+  const el = (target as Element | null)?.closest?.('.page');
+  return el ? pageOfEl.get(el) : undefined;
 };
 
 // ---------- drawing & erasing ----------
@@ -669,7 +1047,7 @@ function endInk(g: InkGesture, e: PointerEvent) {
   const before = snap(g.pv);
   g.pv.strokes.push(s);
   addInk(g.pv, s);
-  commit([{ page: g.pv.index, before, after: snap(g.pv) }]);
+  commit(g.pv.doc, [{ page: g.pv.index, before, after: snap(g.pv) }]);
   const [bx, by, bw, bh] = strokeBounds(s);
   statusPos.textContent =
     `${g.pv.index + 1}쪽 · x ${Math.round(bx * 100)}% y ${Math.round(by * 100)}% · ` +
@@ -729,7 +1107,7 @@ function moveErase(g: EraseGesture, e: PointerEvent) {
 
 function endErase(g: EraseGesture) {
   g.cursor.remove();
-  commit([{ page: g.pv.index, before: g.before, after: snap(g.pv) }]);
+  commit(g.pv.doc, [{ page: g.pv.index, before: g.before, after: snap(g.pv) }]);
 }
 
 // ---------- lasso selection ----------
@@ -863,7 +1241,7 @@ function deleteSelection() {
   pv.strokes = pv.strokes.filter((s) => !ids.has(s.id));
   pv.images = pv.images.filter((im) => !ids.has(im.id));
   buildInk(pv);
-  commit([{ page: pv.index, before, after: snap(pv) }]);
+  commit(pv.doc, [{ page: pv.index, before, after: snap(pv) }]);
 }
 
 function recolorSelection(color: string) {
@@ -873,26 +1251,8 @@ function recolorSelection(color: string) {
   const before = snap(pv);
   pv.strokes = pv.strokes.map((s) => (ids.has(s.id) ? { ...s, color } : s));
   buildInk(pv);
-  commit([{ page: pv.index, before, after: snap(pv) }]);
+  commit(pv.doc, [{ page: pv.index, before, after: snap(pv) }]);
   showSelection(pv, ids);
-}
-
-/** Page whose area is nearest the middle of the screen (keyboard paste target). */
-function centerPage(): PageView | undefined {
-  const sr = scroller.getBoundingClientRect();
-  const cy = sr.top + sr.height / 2;
-  let best: PageView | undefined;
-  let bestD = Infinity;
-  for (const pv of pages) {
-    if (!pv.visible) continue;
-    const r = pv.el.getBoundingClientRect();
-    const d = cy < r.top ? r.top - cy : cy > r.bottom ? cy - r.bottom : 0;
-    if (d < bestD) {
-      bestD = d;
-      best = pv;
-    }
-  }
-  return best;
 }
 
 /** Paste the clipboard centred on (tx, ty) of a page, keeping its shape on any page size. */
@@ -917,15 +1277,15 @@ function pasteAt(pv: PageView, tx: number, ty: number) {
     images.forEach((im) => addImage(pv, im));
     strokes.forEach((s) => addInk(pv, s));
   }
-  commit([{ page: pv.index, before, after: snap(pv) }]);
+  commit(pv.doc, [{ page: pv.index, before, after: snap(pv) }]);
   showSelection(pv, new Set([...strokes.map((s) => s.id), ...images.map((im) => im.id)]));
 }
 
 function pasteCenter() {
-  const pv = centerPage();
+  const pv = activeViewer?.centerPage();
   if (!pv) return;
   const r = pv.el.getBoundingClientRect();
-  const sr = scroller.getBoundingClientRect();
+  const sr = pv.viewer.scroller.getBoundingClientRect();
   pasteAt(pv, clamp01((sr.left + sr.width / 2 - r.left) / r.width), clamp01((sr.top + sr.height / 2 - r.top) / r.height));
 }
 
@@ -1016,55 +1376,10 @@ function endRect(g: RectGesture) {
   showCapture(g.pv, r);
 }
 
-/** Render a region of a page (PDF + ink) to a PNG, about 2200px on its longest side. */
-async function renderRegion(pv: PageView, [x, y, w, h]: number[]): Promise<Blob> {
-  const page = await getPage(pv.index);
-  const scale = Math.min(6, Math.max(1, 2200 / Math.max(w * pv.wPt, h * pv.hPt))); // px per pt
-  const W = Math.max(1, Math.round(w * pv.wPt * scale));
-  const Hpx = Math.max(1, Math.round(h * pv.hPt * scale));
-  const ox = x * pv.wPt * scale;
-  const oy = y * pv.hPt * scale;
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = Hpx;
-  await page.render({ canvas, viewport: page.getViewport({ scale }), transform: [1, 0, 0, 1, -ox, -oy], background: '#ffffff' }).promise;
-  const ctx = canvas.getContext('2d')!;
-  for (const im of pv.images) {
-    const b = await imageBlob(im.blob);
-    if (!b) continue;
-    const bmp = await createImageBitmap(b);
-    ctx.drawImage(bmp, im.x * pv.wPt * scale - ox, im.y * pv.hPt * scale - oy, im.w * pv.wPt * scale, im.h * pv.hPt * scale);
-    bmp.close();
-  }
-  const f = (pv.wPt * scale) / UNITS; // px per ink unit
-  const paint = (c: CanvasRenderingContext2D, tool: (s: Stroke) => boolean) => {
-    c.setTransform(f, 0, 0, f, -ox, -oy);
-    for (const s of pv.strokes) {
-      if (!tool(s)) continue;
-      c.fillStyle = s.color;
-      c.fill(new Path2D(strokeD(s, pv.H)));
-    }
-    c.setTransform(1, 0, 0, 1, 0, 0);
-  };
-  // Highlighter on its own layer so overlaps don't darken, exactly like on screen.
-  const hl = document.createElement('canvas');
-  hl.width = W;
-  hl.height = Hpx;
-  paint(hl.getContext('2d')!, (s) => s.tool === 'highlighter');
-  ctx.globalAlpha = HIGHLIGHT_ALPHA;
-  ctx.drawImage(hl, 0, 0);
-  ctx.globalAlpha = 1;
-  hl.width = hl.height = 0;
-  paint(ctx, (s) => s.tool !== 'highlighter');
-  const blob = await new Promise<Blob>((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('이미지 생성 실패'))), 'image/png'));
-  canvas.width = canvas.height = 0;
-  return blob;
-}
-
 function captureName(pv: PageView) {
   const t = new Date();
   const stamp = `${t.getMonth() + 1}${String(t.getDate()).padStart(2, '0')}_${String(t.getHours()).padStart(2, '0')}${String(t.getMinutes()).padStart(2, '0')}${String(t.getSeconds()).padStart(2, '0')}`;
-  return `${docName || 'notes'}_${pv.index + 1}쪽_${stamp}.png`;
+  return `${pv.viewer.item.name || 'notes'}_${pv.index + 1}쪽_${stamp}.png`;
 }
 
 function showCapture(pv: PageView, [x, y, w, h]: number[]) {
@@ -1074,7 +1389,7 @@ function showCapture(pv: PageView, [x, y, w, h]: number[]) {
   Object.assign(box.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
   const menu = document.createElement('div');
   menu.className = 'sel-menu' + (y < 0.12 ? ' below' : '');
-  const cap: Capture = { pv, box, blob: renderRegion(pv, [x, y, w, h]), ready: null };
+  const cap: Capture = { pv, box, blob: renderRegion(pv.doc, pv.index, [x, y, w, h]), ready: null };
   cap.blob.then((b) => (cap.ready = b)).catch(() => {});
   const btn = (label: string, icon: string, fn: () => void) => {
     const b = document.createElement('button');
@@ -1198,8 +1513,11 @@ function endDrag(g: DragGesture) {
   // Where does the middle of the moved selection land?
   const cx = g.originX + g.dx + (br.width * g.k) / 2;
   const cy = g.originY + g.dy + (br.height * g.k) / 2;
-  const dst = pages.find((p) => {
+  const dst = viewers.flatMap((v) => v.views).find((p) => {
     if (!p.visible) return false;
+    // A page counts only where its pane shows it (pages scrolled under the other pane don't).
+    const pr = p.viewer.scroller.getBoundingClientRect();
+    if (cx < pr.left || cx > pr.right || cy < pr.top || cy > pr.bottom) return false;
     const r = p.el.getBoundingClientRect();
     return cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
   }) ?? src;
@@ -1226,18 +1544,25 @@ function endDrag(g: DragGesture) {
   src.images = src.images.filter((im) => !ids.has(im.id));
   dst.strokes = dst.strokes.concat(moved);
   dst.images = dst.images.concat(movedImages);
-  changes.push({ page: src.index, before: srcBefore, after: snap(src) });
-  if (dst !== src) changes.push({ page: dst.index, before: dstBefore, after: snap(dst) });
   buildInk(src);
   if (dst !== src) buildInk(dst);
-  commit(changes);
+  if (dst.doc !== src.doc) {
+    // Moved into the other document (side by side): each keeps its own undo.
+    commit(src.doc, [{ page: src.index, before: srcBefore, after: snap(src) }]);
+    commit(dst.doc, [{ page: dst.index, before: dstBefore, after: snap(dst) }]);
+  } else {
+    changes.push({ page: src.index, before: srcBefore, after: snap(src) });
+    if (dst.page !== src.page) changes.push({ page: dst.index, before: dstBefore, after: snap(dst) });
+    commit(src.doc, changes);
+  }
+  setActive(dst.viewer);
   showSelection(dst, ids);
 }
 
 // ---------- pointer routing ----------
 function capture(id: number) {
   try {
-    scroller.setPointerCapture(id);
+    workspace.setPointerCapture(id);
   } catch {
     /* pointer already gone */
   }
@@ -1252,6 +1577,8 @@ function onPointerDown(e: PointerEvent) {
   hidePasteMenu();
   if (active) return;
   const target = e.target as Element;
+  const pane = viewers.find((v) => v.root.contains(target));
+  if (pane && pane !== activeViewer) setActive(pane);
   if (target.closest('.sel-menu')) return; // menu buttons handle their own taps
   const onHandle = target.closest('.sel-handle');
   const onBox = target.closest('.sel-box');
@@ -1322,10 +1649,10 @@ function onPointerUp(e: PointerEvent) {
   else endDrag(g);
 }
 
-scroller.addEventListener('pointerdown', onPointerDown);
-scroller.addEventListener('pointermove', onPointerMove);
-scroller.addEventListener('pointerup', onPointerUp);
-scroller.addEventListener('pointercancel', onPointerUp);
+workspace.addEventListener('pointerdown', onPointerDown);
+workspace.addEventListener('pointermove', onPointerMove);
+workspace.addEventListener('pointerup', onPointerUp);
+workspace.addEventListener('pointercancel', onPointerUp);
 
 // iPad: the Pencil must never scroll the page, and a resting palm must not scroll mid-stroke.
 // Fingers keep native scrolling unless "finger writing" is on.
@@ -1333,71 +1660,14 @@ const blockTouch = (e: TouchEvent) => {
   const stylus = Array.from(e.touches).some((t) => (t as Touch & { touchType?: string }).touchType === 'stylus');
   if (stylus || active || (settings.finger && e.touches.length === 1)) e.preventDefault();
 };
-scroller.addEventListener('touchstart', blockTouch, { passive: false });
-scroller.addEventListener('touchmove', blockTouch, { passive: false });
+workspace.addEventListener('touchstart', blockTouch, { passive: false });
+workspace.addEventListener('touchmove', blockTouch, { passive: false });
 // Laptop: right-click on a page offers the paste menu too.
 document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   const pv = pageAt(e.target);
   if (pv) tapAt(pv, norm(e, pv.el.getBoundingClientRect()));
 });
-scroller.addEventListener('scroll', hidePasteMenu, { passive: true });
-
-// ---------- zoom ----------
-const clampZoom = (z: number) => Math.min(4, Math.max(0.5, z));
-
-/** Zoom keeping the content under (fx, fy) — viewport coords inside the scroller — in place. */
-function zoomAt(newZoom: number, fx: number, fy: number) {
-  newZoom = clampZoom(newZoom);
-  const k = newZoom / zoom;
-  if (Math.abs(k - 1) < 0.001) return;
-  const ox = scroller.scrollLeft + fx;
-  const oy = scroller.scrollTop + fy;
-  zoom = newZoom;
-  layoutPages();
-  scroller.scrollLeft = ox * k - fx;
-  scroller.scrollTop = oy * k - fy;
-  for (const pv of pages) dropDetail(pv);
-  scheduleRerender();
-}
-const zoomCenter = (z: number) => zoomAt(z, scroller.clientWidth / 2, scroller.clientHeight / 2);
-
-// Safari (iPad/iPhone) pinch: preview with a CSS transform, re-render when the fingers lift.
-type GestureEvt = Event & { scale: number; clientX: number; clientY: number };
-let gesture: { fx: number; fy: number } | null = null;
-scroller.addEventListener('gesturestart', (ev) => {
-  const e = ev as GestureEvt;
-  e.preventDefault();
-  if (active) return;
-  const r = scroller.getBoundingClientRect();
-  gesture = { fx: e.clientX - r.left, fy: e.clientY - r.top };
-  pagesEl.style.transformOrigin = `${scroller.scrollLeft + gesture.fx}px ${scroller.scrollTop + gesture.fy}px`;
-});
-scroller.addEventListener('gesturechange', (ev) => {
-  const e = ev as GestureEvt;
-  e.preventDefault();
-  if (!gesture) return;
-  pagesEl.style.transform = `scale(${clampZoom(zoom * e.scale) / zoom})`;
-});
-scroller.addEventListener('gestureend', (ev) => {
-  const e = ev as GestureEvt;
-  e.preventDefault();
-  if (!gesture) return;
-  pagesEl.style.transform = '';
-  zoomAt(zoom * e.scale, gesture.fx, gesture.fy);
-  gesture = null;
-});
-// Laptop: ctrl + wheel / trackpad pinch.
-scroller.addEventListener(
-  'wheel',
-  (e) => {
-    if (!e.ctrlKey) return;
-    e.preventDefault();
-    const r = scroller.getBoundingClientRect();
-    zoomAt(zoom * Math.exp(-e.deltaY * 0.01), e.clientX - r.left, e.clientY - r.top);
-  },
-  { passive: false },
-);
 
 // ---------- toolbar ----------
 const TOOL_NAMES: Record<Tool, string> = { pen: '잉크펜 (필압)', ballpoint: '볼펜 (일정한 굵기)', highlighter: '형광펜', eraser: '지우개', lasso: '올가미' };
@@ -1530,11 +1800,19 @@ $('btn-zoom-in').innerHTML = icons.zoomIn;
 $('btn-zoom-out').innerHTML = icons.zoomOut;
 $('btn-finger').innerHTML = icons.finger;
 $('btn-export').innerHTML = icons.export;
+$('btn-split').innerHTML = icons.split;
+$('btn-library').innerHTML = `${icons.library}<span>서재</span>`;
 $('btn-undo').onclick = undo;
 $('btn-redo').onclick = redo;
-$('btn-zoom-in').onclick = () => zoomCenter(zoom * 1.25);
-$('btn-zoom-out').onclick = () => zoomCenter(zoom / 1.25);
-$('btn-zoom-reset').onclick = () => zoomCenter(1);
+$('btn-zoom-in').onclick = () => activeViewer?.zoomCenter(activeViewer.zoom * 1.25);
+$('btn-zoom-out').onclick = () => activeViewer?.zoomCenter(activeViewer.zoom / 1.25);
+$('btn-zoom-reset').onclick = () => activeViewer?.zoomCenter(1);
+$('btn-library').onclick = () => goLibrary();
+$('btn-split').onclick = () => {
+  if (viewers.length < 2) return pickFor(null);
+  // Back to one pane: keep the side being worked in.
+  closePane(viewers.find((v) => v !== activeViewer) ?? viewers[1]);
+};
 const fingerBtn = $('btn-finger');
 const syncFinger = () => fingerBtn.classList.toggle('on', settings.finger);
 fingerBtn.onclick = () => {
@@ -1545,30 +1823,29 @@ fingerBtn.onclick = () => {
 };
 syncFinger();
 
-$('btn-open').onclick = () => fileInput.click();
-fileInput.onchange = async () => {
-  const f = fileInput.files?.[0];
-  fileInput.value = '';
-  if (f) await loadFile(f);
-};
-async function loadFile(f: File) {
-  const buf = await f.arrayBuffer();
-  await kvSet('lastPdf', { name: f.name.replace(/\.pdf$/i, ''), data: new Blob([buf], { type: 'application/pdf' }) });
-  await openPdf(buf, f.name.replace(/\.pdf$/i, ''));
-}
+// Laptop: drop PDFs anywhere. In the library they go to the course on screen; while
+// writing, to the course of the document in front, and the first one opens there.
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
   e.preventDefault();
-  const f = e.dataTransfer?.files?.[0];
-  if (f && /pdf$/i.test(f.type || f.name)) loadFile(f);
+  const files = Array.from(e.dataTransfer?.files ?? []);
+  if (!files.length) return;
+  if (libraryVisible()) {
+    importFiles(files, currentCourseId(), (item) => (document.body.classList.contains('in-library') ? openInPane(0, item) : pickFor(null)));
+    return;
+  }
+  const slot = activeViewer ? viewers.indexOf(activeViewer) : 0;
+  importFiles(files, activeViewer?.item.courseId ?? null, (item) => openInPane(slot, item));
 });
 
 // Preview of what Claude will receive later: every stroke with its page and normalized position.
 $('btn-export').onclick = () => {
+  const v = activeViewer;
+  if (!v) return;
   const out = {
-    document: docName,
+    document: v.item.name,
     coordinateSystem: 'x, y normalized to page width/height (0..1), origin top-left',
-    pages: pages
+    pages: v.doc.pages
       .filter((p) => p.strokes.length || p.images.length)
       .map((p) => ({
         page: p.index + 1,
@@ -1580,14 +1857,16 @@ $('btn-export').onclick = () => {
   const url = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${docName || 'notes'}.ink.json`;
+  a.download = `${v.item.name || 'notes'}.ink.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 };
 
 window.addEventListener('keydown', (e) => {
+  if ((e.target as Element).closest?.('input, textarea, dialog')) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
+  if (libraryVisible()) return;
   if (mod && key === 'z') {
     e.preventDefault();
     if (e.shiftKey) redo();
@@ -1611,35 +1890,43 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-let lastWidth = 0;
-new ResizeObserver(() => {
-  if (scroller.clientWidth === lastWidth) return;
-  lastWidth = scroller.clientWidth;
-  layoutPages();
-  for (const pv of pages) dropDetail(pv);
-  scheduleRerender(120);
-}).observe(scroller);
-
 // ---------- boot ----------
+/** First run with the library: put the PDF that was open before (and the sample) in 미분류. */
+async function migrate() {
+  addSemester(semesterName());
+  const last = await kvGet<{ name: string; data: Blob }>('lastPdf');
+  if (last) {
+    try {
+      await importPdf(await last.data.arrayBuffer(), last.name, null);
+    } catch {
+      /* unreadable old file: skip */
+    }
+  }
+  try {
+    const res = await fetch(asset('sample.pdf'));
+    if (res.ok) await importPdf(await res.arrayBuffer(), '샘플 강의', null);
+  } catch {
+    /* offline: no sample */
+  }
+  await saveLibrary();
+  if (last) await kvDel('lastPdf');
+}
+
 async function boot() {
   renderToolbar();
   updateUndoButtons();
   requestPersistence();
   kvSet('clipboard', null).catch(() => {}); // the copy no longer outlives the app (older versions kept it)
-  const empty = $('empty');
-  empty.hidden = false;
-  try {
-    const last = await kvGet<{ name: string; data: Blob }>('lastPdf');
-    if (last) {
-      await openPdf(await last.data.arrayBuffer(), last.name);
-    } else {
-      const res = await fetch(asset('sample.pdf'));
-      await openPdf(await res.arrayBuffer(), '샘플 강의');
-    }
-    empty.hidden = true;
-  } catch (err) {
-    empty.innerHTML = `<p>PDF를 열지 못했어요: ${(err as Error).message}</p>`;
-    console.error(err);
-  }
+  mountLibrary(document.body);
+  if (!(await loadLibrary())) await migrate();
+  const session = JSON.parse(localStorage.getItem('dn-session') || 'null') as { panes?: string[] } | null;
+  const items = (session?.panes ?? []).map(itemById).filter((i): i is Item => !!i);
+  if (!items.length) return goLibrary();
+  for (const [slot, item] of items.slice(0, 2).entries()) await openInPane(slot, item);
 }
-boot();
+boot().catch((err) => {
+  statusPos.textContent = '시작하지 못했어요: ' + (err as Error).message;
+});
+
+// Keep lib referenced for debugging in the console.
+(window as unknown as { dumbo: unknown }).dumbo = { lib, viewers: () => viewers };
