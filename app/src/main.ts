@@ -9,6 +9,7 @@ import {
   inkBounds,
   linePoints,
   mapStroke,
+  nearlyStraight,
   newId,
   strokeBounds,
   strokeD,
@@ -31,7 +32,8 @@ const PEN_SIZES = [0.0018, 0.003, 0.005]; // fraction of page width
 const HL_SIZES = [0.012, 0.018, 0.026];
 const ERASER_SIZES = [0.006, 0.012, 0.024];
 const MAX_BASE_PIXELS = 4_500_000; // whole-page PDF bitmap; sharper detail is rendered for the visible area
-const HOLD_MS = 450; // hold the pencil still this long, then move → straight line
+const HOLD_MS = 100; // hold the pencil still this long at the start, then move → straight line
+const END_HOLD_MS = 500; // pause this long at the end of a nearly straight stroke → it snaps straight
 const HOLD_SLOP = 4; // css px of jitter allowed while holding
 
 interface Settings {
@@ -44,6 +46,7 @@ interface Settings {
   hlSize: number;
   eraserSize: number;
   eraserMode: 'stroke' | 'partial';
+  lassoMode: 'free' | 'rect';
   finger: boolean;
 }
 const settings: Settings = {
@@ -56,6 +59,7 @@ const settings: Settings = {
   hlSize: 1,
   eraserSize: 1,
   eraserMode: 'stroke',
+  lassoMode: 'free',
   finger: false,
   ...JSON.parse(localStorage.getItem('dn-settings2') || '{}'),
 };
@@ -486,6 +490,10 @@ interface InkGesture {
   moved: boolean;
   line: boolean;
   holdTimer: number;
+  endTimer: number;
+  anchorX: number; // where the pencil last came to rest (end-hold detection)
+  anchorY: number;
+  lastPt: number[];
   samples: number;
   started: number;
 }
@@ -519,7 +527,16 @@ interface DragGesture {
   originX: number; // selection top-left, viewport px
   originY: number;
 }
-let active: InkGesture | EraseGesture | LassoGesture | DragGesture | null = null;
+interface RectGesture {
+  kind: 'rect';
+  pointerId: number;
+  pv: PageView;
+  rect: DOMRect;
+  start: number[];
+  end: number[];
+  el: SVGRectElement;
+}
+let active: InkGesture | EraseGesture | LassoGesture | RectGesture | DragGesture | null = null;
 
 function startInk(e: PointerEvent, pv: PageView) {
   const rect = pv.el.getBoundingClientRect();
@@ -538,7 +555,8 @@ function startInk(e: PointerEvent, pv: PageView) {
   (tool === 'highlighter' ? pv.hlG : pv.penG).append(liveEl);
   const g: InkGesture = {
     kind: 'ink', pointerId: e.pointerId, pv, rect, stroke, liveEl,
-    downX: e.clientX, downY: e.clientY, moved: false, line: false, holdTimer: 0, samples: 0, started: performance.now(),
+    downX: e.clientX, downY: e.clientY, moved: false, line: false, holdTimer: 0, endTimer: 0,
+    anchorX: e.clientX, anchorY: e.clientY, lastPt: [x, y], samples: 0, started: performance.now(),
   };
   g.holdTimer = window.setTimeout(() => {
     if (active !== g || g.moved) return;
@@ -548,6 +566,16 @@ function startInk(e: PointerEvent, pv: PageView) {
     drawLive(g);
   }, HOLD_MS);
   active = g;
+  drawLive(g);
+}
+
+/** Pencil rested at the end of a nearly straight stroke: snap it to a line it can keep adjusting. */
+function endHold(g: InkGesture) {
+  if (active !== g || g.line) return;
+  if (!nearlyStraight(g.stroke.points, g.pv.hPt / g.pv.wPt)) return;
+  g.line = true;
+  g.stroke.points = linePoints(g.stroke.points[0], g.lastPt, g.pv.hPt / g.pv.wPt);
+  statusPos.textContent = '직선으로 바꿨어요 · 움직이면 끝점이 따라와요';
   drawLive(g);
 }
 
@@ -562,11 +590,18 @@ function moveInk(g: InkGesture, e: PointerEvent) {
     g.moved = true;
     if (!g.line) clearTimeout(g.holdTimer);
   }
+  g.lastPt = norm(e, g.rect);
   if (g.line) {
-    const [x, y] = norm(e, g.rect);
-    g.stroke.points = linePoints(g.stroke.points[0], [x, y], g.pv.hPt / g.pv.wPt);
+    g.stroke.points = linePoints(g.stroke.points[0], g.lastPt, g.pv.hPt / g.pv.wPt);
     drawLive(g);
     return;
+  }
+  // Restart the end-hold clock whenever the pencil really moves (jitter doesn't count).
+  if (g.moved && Math.hypot(e.clientX - g.anchorX, e.clientY - g.anchorY) > HOLD_SLOP) {
+    g.anchorX = e.clientX;
+    g.anchorY = e.clientY;
+    clearTimeout(g.endTimer);
+    g.endTimer = window.setTimeout(() => endHold(g), END_HOLD_MS);
   }
   for (const ev of evs) {
     const [x, y] = norm(ev, g.rect);
@@ -581,6 +616,7 @@ function moveInk(g: InkGesture, e: PointerEvent) {
 
 function endInk(g: InkGesture, e: PointerEvent) {
   clearTimeout(g.holdTimer);
+  clearTimeout(g.endTimer);
   g.liveEl.remove();
   const secs = (performance.now() - g.started) / 1000;
   if (secs > 0.15 && e.pointerType === 'pen' && !g.line) statusRate.textContent = `펜 입력 ${Math.round(g.samples / secs)}회/초`;
@@ -799,6 +835,154 @@ function updatePasteChip() {
   pasteChip.hidden = !(clipboard && settings.tool === 'lasso');
 }
 
+// ---------- rectangle capture: area of PDF + ink → image ----------
+interface Capture {
+  pv: PageView;
+  box: HTMLDivElement;
+  blob: Promise<Blob>;
+  ready: Blob | null;
+}
+let captureBox: Capture | null = null;
+
+const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
+
+function startRect(e: PointerEvent, pv: PageView) {
+  const rect = pv.el.getBoundingClientRect();
+  const p = norm(e, rect);
+  const el = svgEl('rect', { class: 'lasso-path' });
+  pv.uiG.append(el);
+  active = { kind: 'rect', pointerId: e.pointerId, pv, rect, start: p, end: p, el };
+}
+
+function rectOf(g: RectGesture): [number, number, number, number] {
+  const x0 = clamp01(Math.min(g.start[0], g.end[0]));
+  const y0 = clamp01(Math.min(g.start[1], g.end[1]));
+  const x1 = clamp01(Math.max(g.start[0], g.end[0]));
+  const y1 = clamp01(Math.max(g.start[1], g.end[1]));
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+function moveRect(g: RectGesture, e: PointerEvent) {
+  g.end = norm(e, g.rect);
+  const [x, y, w, h] = rectOf(g);
+  g.el.setAttribute('x', String(x * UNITS));
+  g.el.setAttribute('y', String(y * g.pv.H));
+  g.el.setAttribute('width', String(w * UNITS));
+  g.el.setAttribute('height', String(h * g.pv.H));
+}
+
+function endRect(g: RectGesture) {
+  g.el.remove();
+  const r = rectOf(g);
+  if (r[2] < 0.01 || r[3] < 0.01) return;
+  showCapture(g.pv, r);
+}
+
+/** Render a region of a page (PDF + ink) to a PNG, about 2200px on its longest side. */
+async function renderRegion(pv: PageView, [x, y, w, h]: number[]): Promise<Blob> {
+  const page = await getPage(pv.index);
+  const scale = Math.min(6, Math.max(1, 2200 / Math.max(w * pv.wPt, h * pv.hPt))); // px per pt
+  const W = Math.max(1, Math.round(w * pv.wPt * scale));
+  const Hpx = Math.max(1, Math.round(h * pv.hPt * scale));
+  const ox = x * pv.wPt * scale;
+  const oy = y * pv.hPt * scale;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = Hpx;
+  await page.render({ canvas, viewport: page.getViewport({ scale }), transform: [1, 0, 0, 1, -ox, -oy], background: '#ffffff' }).promise;
+  const ctx = canvas.getContext('2d')!;
+  const f = (pv.wPt * scale) / UNITS; // px per ink unit
+  const paint = (c: CanvasRenderingContext2D, tool: (s: Stroke) => boolean) => {
+    c.setTransform(f, 0, 0, f, -ox, -oy);
+    for (const s of pv.strokes) {
+      if (!tool(s)) continue;
+      c.fillStyle = s.color;
+      c.fill(new Path2D(strokeD(s, pv.H)));
+    }
+    c.setTransform(1, 0, 0, 1, 0, 0);
+  };
+  // Highlighter on its own layer so overlaps don't darken, exactly like on screen.
+  const hl = document.createElement('canvas');
+  hl.width = W;
+  hl.height = Hpx;
+  paint(hl.getContext('2d')!, (s) => s.tool === 'highlighter');
+  ctx.globalAlpha = HIGHLIGHT_ALPHA;
+  ctx.drawImage(hl, 0, 0);
+  ctx.globalAlpha = 1;
+  hl.width = hl.height = 0;
+  paint(ctx, (s) => s.tool !== 'highlighter');
+  const blob = await new Promise<Blob>((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('이미지 생성 실패'))), 'image/png'));
+  canvas.width = canvas.height = 0;
+  return blob;
+}
+
+function captureName(pv: PageView) {
+  const t = new Date();
+  const stamp = `${t.getMonth() + 1}${String(t.getDate()).padStart(2, '0')}_${String(t.getHours()).padStart(2, '0')}${String(t.getMinutes()).padStart(2, '0')}${String(t.getSeconds()).padStart(2, '0')}`;
+  return `${docName || 'notes'}_${pv.index + 1}쪽_${stamp}.png`;
+}
+
+function showCapture(pv: PageView, [x, y, w, h]: number[]) {
+  clearCapture();
+  const box = document.createElement('div');
+  box.className = 'cap-box';
+  Object.assign(box.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
+  const menu = document.createElement('div');
+  menu.className = 'sel-menu' + (y < 0.12 ? ' below' : '');
+  const cap: Capture = { pv, box, blob: renderRegion(pv, [x, y, w, h]), ready: null };
+  cap.blob.then((b) => (cap.ready = b)).catch(() => {});
+  const btn = (label: string, icon: string, fn: () => void) => {
+    const b = document.createElement('button');
+    b.innerHTML = `${icon}<span>${label}</span>`;
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      fn();
+    };
+    menu.append(b);
+  };
+  btn('이미지 복사', icons.copy, async () => {
+    try {
+      // Pass the promise straight to the clipboard so Safari keeps the tap as the user gesture.
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': cap.blob })]);
+      statusPos.textContent = '영역을 이미지로 복사했어요 · 다른 앱에 붙여넣기 하세요';
+      clearCapture();
+    } catch (err) {
+      statusPos.textContent = '복사가 안 돼서 공유·저장을 써 주세요 (' + (err as Error).message + ')';
+    }
+  });
+  btn('공유·저장', icons.export, async () => {
+    const blob = cap.ready ?? (await cap.blob);
+    const file = new File([blob], captureName(pv), { type: 'image/png' });
+    try {
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file] });
+        clearCapture();
+        return;
+      }
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    statusPos.textContent = `${file.name} 저장`;
+    clearCapture();
+  });
+  btn('닫기', '', () => clearCapture());
+  box.append(menu);
+  pv.el.append(box);
+  captureBox = cap;
+  statusPos.textContent = `${pv.index + 1}쪽 영역 선택 · 이미지 복사 또는 공유·저장`;
+}
+
+function clearCapture() {
+  captureBox?.box.remove();
+  captureBox = null;
+}
+
 function startDrag(e: PointerEvent, mode: 'move' | 'scale') {
   if (!selection) return;
   const pv = selection.pv;
@@ -921,7 +1105,11 @@ function onPointerDown(e: PointerEvent) {
   e.preventDefault();
   capture(e.pointerId);
   closePalette();
-  if (settings.tool === 'lasso') startLasso(e, pv);
+  clearCapture();
+  if (settings.tool === 'lasso' && settings.lassoMode === 'rect') {
+    clearSelection();
+    startRect(e, pv);
+  } else if (settings.tool === 'lasso') startLasso(e, pv);
   else if (settings.tool === 'eraser') startErase(e, pv);
   else {
     clearSelection();
@@ -935,6 +1123,7 @@ function onPointerMove(e: PointerEvent) {
   if (active.kind === 'ink') moveInk(active, e);
   else if (active.kind === 'erase') moveErase(active, e);
   else if (active.kind === 'lasso') moveLasso(active, e);
+  else if (active.kind === 'rect') moveRect(active, e);
   else moveDrag(active, e);
 }
 
@@ -945,6 +1134,7 @@ function onPointerUp(e: PointerEvent) {
   if (g.kind === 'ink') endInk(g, e);
   else if (g.kind === 'erase') endErase(g);
   else if (g.kind === 'lasso') endLasso(g);
+  else if (g.kind === 'rect') endRect(g);
   else endDrag(g);
 }
 
@@ -1105,10 +1295,25 @@ function renderToolbar() {
       }, ['작게', '보통', '크게']),
     );
   } else {
+    const seg = document.createElement('div');
+    seg.className = 'seg small';
+    for (const [mode, label] of [['free', '자유형'], ['rect', '사각 캡처']] as const) {
+      const b = document.createElement('button');
+      b.className = 'seg-btn' + (settings.lassoMode === mode ? ' on' : '');
+      b.textContent = label;
+      b.onclick = () => {
+        settings.lassoMode = mode;
+        clearSelection();
+        clearCapture();
+        saveSettings();
+        renderToolbar();
+      };
+      seg.append(b);
+    }
     const hint = document.createElement('span');
     hint.className = 'hint';
-    hint.textContent = '필기를 둘러서 선택';
-    ctx.append(hint);
+    hint.textContent = settings.lassoMode === 'rect' ? '드래그해서 영역을 이미지로' : '필기를 둘러서 선택';
+    ctx.append(seg, hint);
   }
   updatePasteChip();
 }
@@ -1124,6 +1329,7 @@ $('tools').addEventListener('click', (e) => {
   if (!b) return;
   settings.tool = b.dataset.tool as Tool;
   if (settings.tool !== 'lasso') clearSelection();
+  clearCapture();
   closePalette();
   saveSettings();
   renderToolbar();
@@ -1211,6 +1417,7 @@ window.addEventListener('keydown', (e) => {
     deleteSelection();
   } else if (key === 'escape') {
     clearSelection();
+    clearCapture();
     closePalette();
   }
 });

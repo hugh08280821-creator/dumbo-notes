@@ -220,6 +220,23 @@ export function linePoints(a: number[], b: number[], aspect: number): number[][]
   return out;
 }
 
+/**
+ * Is this freehand stroke close enough to a straight line to snap it?
+ * Every point must stay within 12% of the chord length from the chord, and the chord
+ * must be at least 1.5% of the page width (so pausing mid-letter never straightens it).
+ */
+export function nearlyStraight(points: number[][], aspect: number): boolean {
+  if (points.length < 2) return false;
+  const [ax, ay0] = points[0];
+  const [bx, by0] = points[points.length - 1];
+  const ay = ay0 * aspect;
+  const by = by0 * aspect;
+  const len = Math.hypot(bx - ax, by - ay);
+  if (len < 0.015) return false;
+  const tol = len * 0.12;
+  return points.every(([x, y]) => segDist(x, y * aspect, ax, ay, bx, by) <= tol);
+}
+
 const r5 = (n: number) => Math.round(n * 1e5) / 1e5;
 
 /** New stroke with every point mapped through fn and the width scaled by k. */

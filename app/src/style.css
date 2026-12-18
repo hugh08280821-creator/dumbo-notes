@@ -258,6 +258,15 @@ button:disabled { opacity: 0.3; cursor: default; }
   background: var(--c);
   box-shadow: 0 0 0 2px #fff;
 }
+.cap-box {
+  position: absolute;
+  border: 2px solid var(--accent);
+  border-radius: 3px;
+  box-shadow: 0 0 0 9999px rgba(20, 20, 30, 0.18);
+  pointer-events: none;
+  z-index: 3;
+}
+.cap-box .sel-menu { pointer-events: auto; }
 .drag-overlay {
   position: fixed;
   z-index: 50;
