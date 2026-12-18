@@ -624,6 +624,52 @@ body.in-library #app { visibility: hidden; }
 .drow-more { flex: none; width: 34px; height: 34px; margin-right: 4px; border-radius: 8px; font-size: 18px; color: var(--muted); }
 .drow-more:active { background: rgba(0, 0, 0, 0.06); }
 
+/* drag a document out of the drawer onto a side */
+.drawer-panel, .drawer-backdrop { transition: transform 0.2s ease, opacity 0.2s ease; }
+.drawer.dragging .drawer-panel { transform: translateX(-105%); }
+.drawer.dragging .drawer-backdrop { opacity: 0; }
+.drawer.dragging { pointer-events: none; }
+.drag-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 140;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px 8px 8px;
+  max-width: 260px;
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+  font-weight: 600;
+  font-size: 14px;
+  pointer-events: none;
+  opacity: 0.95;
+}
+.drag-ghost > div:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drop-zones {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  pointer-events: none;
+}
+.drop-zones.stack { flex-direction: column; }
+.drop-zone {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  border: 2px dashed rgba(47, 111, 236, 0.45);
+  border-radius: 16px;
+  background: rgba(230, 238, 253, 0.55);
+  transition: background 0.12s, border-color 0.12s;
+}
+.drop-zone span { padding: 8px 14px; border-radius: 10px; background: #fff; color: var(--accent); font-weight: 700; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1); }
+.drop-zone.on { background: rgba(47, 111, 236, 0.28); border-color: var(--accent); border-style: solid; }
+
 /* ---------- menus, dialogs, toast ---------- */
 .menu {
   position: fixed;

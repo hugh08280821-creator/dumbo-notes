@@ -468,6 +468,11 @@ export interface DrawerOptions {
   onImport: (files: File[], courseId: string | null) => void;
   onFull: () => void; // go to the whole library screen
   onChanged: () => void; // a name changed
+  // Long-press a document and drag it onto the left/right half of the screen.
+  onDragStart: () => void;
+  onDragMove: (x: number, y: number) => void;
+  onDrop: (item: Item, x: number, y: number) => boolean; // false: not over a side
+  onDragCancel: () => void;
 }
 let dOpts: DrawerOptions | null = null;
 let dLevel: 'nav' | 'items' = 'items';
@@ -600,7 +605,11 @@ function drawerRow(item: Item, isOpen: boolean, showPath: boolean) {
   meta.textContent = (isOpen ? '열려 있음 · ' : '') + `${item.pages}쪽` + (showPath ? ` · ${itemPath(item)}` : '');
   text.append(name, meta);
   btn.append(thumb, text);
-  btn.onclick = () => dOpts?.onOpen(item);
+  btn.onclick = () => {
+    if (suppressClick) return;
+    dOpts?.onOpen(item);
+  };
+  btn.addEventListener('pointerdown', (e) => startPress(e, item, btn));
   const more = document.createElement('button');
   more.className = 'drow-more';
   more.textContent = '⋯';
@@ -625,4 +634,95 @@ function drawerRow(item: Item, isOpen: boolean, showPath: boolean) {
   };
   row.append(btn, more);
   return row;
+}
+
+// ---------- long-press drag out of the drawer ----------
+const HOLD_MS = 350;
+let suppressClick = false;
+let dragging = false;
+let ghost: HTMLDivElement | null = null;
+
+// While dragging, stop the drawer list from scrolling under the finger.
+drawer.addEventListener(
+  'touchmove',
+  (e) => {
+    if (dragging) e.preventDefault();
+  },
+  { passive: false },
+);
+
+function startPress(e: PointerEvent, item: Item, btn: HTMLElement) {
+  if (e.button > 0) return;
+  suppressClick = false;
+  const x0 = e.clientX;
+  const y0 = e.clientY;
+  let started = false;
+  const timer = window.setTimeout(() => {
+    started = true;
+    beginDrag(item, btn, x0, y0);
+    try {
+      btn.setPointerCapture(e.pointerId);
+    } catch {
+      /* pointer already gone */
+    }
+  }, HOLD_MS);
+  const move = (ev: PointerEvent) => {
+    if (ev.pointerId !== e.pointerId) return;
+    if (!started) {
+      if (Math.hypot(ev.clientX - x0, ev.clientY - y0) > 8) cleanup(); // a scroll, not a hold
+      return;
+    }
+    ev.preventDefault();
+    moveGhost(ev.clientX, ev.clientY);
+    dOpts?.onDragMove(ev.clientX, ev.clientY);
+  };
+  const up = (ev: PointerEvent) => {
+    if (ev.pointerId !== e.pointerId) return;
+    const wasStarted = started;
+    cleanup();
+    if (!wasStarted) return;
+    suppressClick = true; // the click that follows this pointerup must not open the item
+    setTimeout(() => (suppressClick = false), 400);
+    endDrag();
+    const dropped = ev.type === 'pointerup' && dOpts ? dOpts.onDrop(item, ev.clientX, ev.clientY) : false;
+    if (!dropped) {
+      dOpts?.onDragCancel();
+      drawer.classList.remove('dragging');
+    }
+  };
+  const cleanup = () => {
+    clearTimeout(timer);
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', up);
+  };
+  window.addEventListener('pointermove', move, { passive: false });
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', up);
+}
+
+function beginDrag(item: Item, btn: HTMLElement, x: number, y: number) {
+  dragging = true;
+  ghost = document.createElement('div');
+  ghost.className = 'drag-ghost';
+  const thumb = btn.querySelector('.drow-thumb')?.cloneNode(true) as HTMLElement | undefined;
+  const name = document.createElement('div');
+  name.textContent = item.name;
+  if (thumb) ghost.append(thumb);
+  ghost.append(name);
+  document.body.append(ghost);
+  moveGhost(x, y);
+  drawer.classList.add('dragging'); // the list slides away so both halves of the screen show
+  dOpts?.onDragStart();
+  dOpts?.onDragMove(x, y);
+}
+
+function moveGhost(x: number, y: number) {
+  if (ghost) ghost.style.transform = `translate(${x - 30}px, ${y - 40}px)`;
+}
+
+function endDrag() {
+  dragging = false;
+  ghost?.remove();
+  ghost = null;
 }

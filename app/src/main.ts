@@ -377,15 +377,19 @@ class Viewer {
     this.title = document.createElement('span');
     this.title.className = 'pane-title';
     this.title.textContent = item.name;
+    const flip = document.createElement('button');
+    flip.className = 'pane-btn';
+    flip.textContent = '⇄ 자리 바꾸기';
+    flip.onclick = () => swapPanes();
     const swap = document.createElement('button');
     swap.className = 'pane-btn';
-    swap.textContent = '바꾸기';
+    swap.textContent = '다른 문서';
     swap.onclick = () => pickFor(this);
     const close = document.createElement('button');
     close.className = 'pane-btn';
     close.textContent = '닫기';
     close.onclick = () => closePane(this);
-    head.append(this.title, swap, close);
+    head.append(this.title, flip, swap, close);
     this.scroller = document.createElement('main');
     this.scroller.className = 'scroller';
     this.pagesEl = document.createElement('div');
@@ -621,6 +625,9 @@ function layoutPanes() {
   const split = viewers.length === 2;
   workspace.classList.toggle('split', split);
   workspace.classList.toggle('stack', split && window.innerHeight > window.innerWidth);
+  // Position comes from CSS order, so swapping sides never moves (and resets) the panes in the DOM.
+  viewers.forEach((v, i) => (v.root.style.order = String(i * 2)));
+  divider.style.order = '1';
   if (split) {
     viewers[0].root.style.flex = `${ratio} 1 0`;
     viewers[1].root.style.flex = `${1 - ratio} 1 0`;
@@ -676,6 +683,52 @@ async function openInPane(slot: number, item: Item) {
   if (!item.thumbAt) makeThumb(doc);
   const n = doc.strokeCount;
   statusPos.textContent = n ? `${item.name} · 저장된 획 ${n}개를 불러왔어요` : `${item.name} · 펜슬로 써보세요`;
+}
+
+/** Left ↔ right (top ↔ bottom); each side keeps its size. */
+function swapPanes() {
+  if (viewers.length < 2) return;
+  clearSelection();
+  clearCapture();
+  viewers.reverse();
+  layoutPanes();
+  setActive(activeViewer);
+  saveSession();
+}
+
+/** Open `item` on one side (0 = left/top, 1 = right/bottom). With one pane open, it goes beside it. */
+async function openSide(item: Item, side: number) {
+  if (viewers.length < 2) {
+    await openInPane(1, item);
+    if (side === 0) swapPanes();
+  } else {
+    await openInPane(side, item);
+  }
+}
+
+// Drop zones shown while a document is dragged out of the drawer.
+const dropZones = document.createElement('div');
+dropZones.className = 'drop-zones';
+dropZones.innerHTML = '<div class="drop-zone"><span></span></div><div class="drop-zone"><span></span></div>';
+function sideAt(x: number, y: number): number | null {
+  const r = workspace.getBoundingClientRect();
+  if (x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
+  const stack = window.innerHeight > window.innerWidth;
+  return stack ? (y < r.top + r.height / 2 ? 0 : 1) : x < r.left + r.width / 2 ? 0 : 1;
+}
+function showDropZones() {
+  const stack = window.innerHeight > window.innerWidth;
+  const split = viewers.length > 1;
+  dropZones.classList.toggle('stack', stack);
+  const [a, b] = dropZones.querySelectorAll('span');
+  const where = stack ? ['위', '아래'] : ['왼쪽', '오른쪽'];
+  a.textContent = split ? `${where[0]} 문서 바꾸기` : `${where[0]}에 나란히 열기`;
+  b.textContent = split ? `${where[1]} 문서 바꾸기` : `${where[1]}에 나란히 열기`;
+  workspace.append(dropZones);
+}
+function hoverDropZones(x: number, y: number) {
+  const side = sideAt(x, y);
+  dropZones.querySelectorAll('.drop-zone').forEach((z, i) => z.classList.toggle('on', i === side));
 }
 
 function closePane(v: Viewer) {
@@ -1843,6 +1896,17 @@ function toggleDrawer() {
         closeDrawer();
         goLibrary();
       },
+      onDragStart: showDropZones,
+      onDragMove: hoverDropZones,
+      onDrop: (item, x, y) => {
+        dropZones.remove();
+        const side = sideAt(x, y);
+        if (side === null) return false;
+        closeDrawer();
+        openSide(item, side);
+        return true;
+      },
+      onDragCancel: () => dropZones.remove(),
       onChanged: () => {
         for (const v of viewers) v.title.textContent = v.item.name;
         setActive(activeViewer);
