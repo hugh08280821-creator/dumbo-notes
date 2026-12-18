@@ -23,14 +23,14 @@
         </div>
         <div class="tb-group tb-center">
           <div class="seg" id="tools">
-            <button class="tool" data-tool="pen" title="펜"></button>
-            <button class="tool" data-tool="highlighter" title="형광펜"></button>
-            <button class="tool" data-tool="eraser" title="지우개"></button>
+            <button class="tool" data-tool="pen"></button>
+            <button class="tool" data-tool="ballpoint"></button>
+            <button class="tool" data-tool="highlighter"></button>
+            <button class="tool" data-tool="eraser"></button>
+            <button class="tool" data-tool="lasso"></button>
           </div>
           <div class="sep"></div>
-          <div class="swatches" id="swatches"></div>
-          <div class="sep"></div>
-          <div class="sizes" id="sizes"></div>
+          <div class="tool-options" id="tool-options"></div>
           <div class="sep"></div>
           <button class="tb-btn icon" id="btn-undo" title="실행 취소"></button>
           <button class="tb-btn icon" id="btn-redo" title="다시 실행"></button>
@@ -46,6 +46,7 @@
       </header>
       <main id="scroller">
         <div id="pages"></div>
+        <button id="paste-chip" class="paste-chip" hidden></button>
         <div id="empty" class="empty" hidden>
           <p>PDF를 불러오는 중…</p>
         </div>
