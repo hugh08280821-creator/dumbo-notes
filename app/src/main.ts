@@ -24,7 +24,9 @@ import { icons } from './icons';
 import { imageURL, putImage } from './images';
 import {
   addSemester,
+  closeDrawer,
   currentCourseId,
+  drawerOpen,
   hideLibrary,
   importPdf,
   itemById,
@@ -33,6 +35,7 @@ import {
   libraryVisible,
   loadLibrary,
   mountLibrary,
+  openDrawer,
   refreshLibrary,
   saveLibrary,
   semesterName,
@@ -742,6 +745,7 @@ function showEditor() {
 }
 
 async function goLibrary() {
+  closeDrawer();
   await closeAllPanes();
   localStorage.setItem('dn-session', JSON.stringify({ panes: [] }));
   document.body.classList.add('in-library');
@@ -1807,7 +1811,46 @@ $('btn-redo').onclick = redo;
 $('btn-zoom-in').onclick = () => activeViewer?.zoomCenter(activeViewer.zoom * 1.25);
 $('btn-zoom-out').onclick = () => activeViewer?.zoomCenter(activeViewer.zoom / 1.25);
 $('btn-zoom-reset').onclick = () => activeViewer?.zoomCenter(1);
-$('btn-library').onclick = () => goLibrary();
+$('btn-library').onclick = () => toggleDrawer();
+
+/** 서재 while writing: the list slides in over the open PDF(s); picking one replaces the pane in use. */
+function toggleDrawer() {
+  if (drawerOpen()) return closeDrawer();
+  if (!viewers.length) return goLibrary();
+  clearSelection();
+  clearCapture();
+  hidePasteMenu();
+  const slotOf = () => Math.max(0, activeViewer ? viewers.indexOf(activeViewer) : 0);
+  openDrawer(
+    {
+      openIds: () => viewers.map((v) => v.item.id),
+      split: () => viewers.length > 1,
+      onOpen: (item) => {
+        closeDrawer();
+        if (viewers[slotOf()]?.item.id === item.id) return;
+        openInPane(slotOf(), item);
+      },
+      onBeside: (item) => {
+        closeDrawer();
+        openInPane(viewers.length < 2 ? 1 : 1 - slotOf(), item);
+      },
+      onImport: (files, courseId) =>
+        importFiles(files, courseId, (item) => {
+          closeDrawer();
+          openInPane(slotOf(), item);
+        }),
+      onFull: () => {
+        closeDrawer();
+        goLibrary();
+      },
+      onChanged: () => {
+        for (const v of viewers) v.title.textContent = v.item.name;
+        setActive(activeViewer);
+      },
+    },
+    activeViewer?.item,
+  );
+}
 $('btn-split').onclick = () => {
   if (viewers.length < 2) return pickFor(null);
   // Back to one pane: keep the side being worked in.
@@ -1867,6 +1910,10 @@ window.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   if (libraryVisible()) return;
+  if (drawerOpen()) {
+    if (key === 'escape') closeDrawer();
+    return;
+  }
   if (mod && key === 'z') {
     e.preventDefault();
     if (e.shiftKey) redo();

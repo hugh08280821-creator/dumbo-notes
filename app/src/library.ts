@@ -122,6 +122,7 @@ const setSel = (s: Sel) => {
   sel = s;
   localStorage.setItem('dn-lib-sel', JSON.stringify(s));
   render();
+  if (!drawer.hidden) renderDrawer();
 };
 
 export interface LibraryOptions {
@@ -159,16 +160,22 @@ fileInput.multiple = true;
 fileInput.hidden = true;
 root.append(fileInput);
 
-q<HTMLButtonElement>('.lib-import').onclick = () => fileInput.click();
+// One file picker for the library screen and the drawer; whoever opened it gets the files.
+let importTo: ((files: File[], courseId: string | null) => void) | undefined;
+function pickFiles(to: (files: File[], courseId: string | null) => void) {
+  importTo = to;
+  fileInput.click();
+}
+q<HTMLButtonElement>('.lib-import').onclick = () => pickFiles((f, c) => opts?.onImport(f, c));
 fileInput.onchange = () => {
   const files = Array.from(fileInput.files ?? []);
   fileInput.value = '';
-  if (files.length) opts?.onImport(files, currentCourseId());
+  if (files.length) importTo?.(files, currentCourseId());
 };
 q<HTMLButtonElement>('.lib-cancel').onclick = () => opts?.onCancel?.();
 
 export function mountLibrary(parent: HTMLElement) {
-  parent.append(root);
+  parent.append(root, drawer);
 }
 
 export function showLibrary(o: LibraryOptions) {
@@ -184,6 +191,7 @@ export function hideLibrary() {
 export const libraryVisible = () => !root.hidden;
 export function refreshLibrary() {
   if (!root.hidden) render();
+  if (!drawer.hidden) renderDrawer();
 }
 
 /** Where a newly imported PDF goes: the course being looked at, else 미분류. */
@@ -364,7 +372,7 @@ function moveMenu(anchor: Element, item: Item) {
 async function moveTo(item: Item, courseId: string | null) {
   item.courseId = courseId;
   await saveLibrary();
-  render();
+  refreshLibrary();
 }
 
 async function addCourse(s: Semester) {
@@ -449,4 +457,172 @@ function courseMenu(anchor: Element, c: Course) {
       },
     },
   ]);
+}
+
+// ---------- drawer: the library over an open document ----------
+export interface DrawerOptions {
+  openIds: () => string[]; // documents on screen now
+  split: () => boolean;
+  onOpen: (item: Item) => void; // replace the pane being written in
+  onBeside: (item: Item) => void; // open in the other pane
+  onImport: (files: File[], courseId: string | null) => void;
+  onFull: () => void; // go to the whole library screen
+  onChanged: () => void; // a name changed
+}
+let dOpts: DrawerOptions | null = null;
+let dLevel: 'nav' | 'items' = 'items';
+
+const drawer = document.createElement('div');
+drawer.className = 'drawer';
+drawer.hidden = true;
+drawer.innerHTML = `
+  <div class="drawer-backdrop"></div>
+  <aside class="drawer-panel">
+    <header class="drawer-head">
+      <button class="drawer-back" title="과목 목록">‹</button>
+      <div class="drawer-titles"><div class="drawer-title"></div><div class="drawer-sub"></div></div>
+      <button class="drawer-import" title="이 과목에 PDF 가져오기">+ 가져오기</button>
+    </header>
+    <div class="drawer-body"></div>
+    <footer class="drawer-foot"><button class="drawer-full">서재 전체 화면으로</button></footer>
+  </aside>`;
+const dq = <T extends HTMLElement>(s: string) => drawer.querySelector(s) as T;
+const dBody = dq<HTMLDivElement>('.drawer-body');
+dq<HTMLDivElement>('.drawer-backdrop').onclick = () => closeDrawer();
+dq<HTMLButtonElement>('.drawer-back').onclick = () => {
+  dLevel = dLevel === 'nav' ? 'items' : 'nav';
+  renderDrawer();
+};
+dq<HTMLButtonElement>('.drawer-import').onclick = () => pickFiles((f, c) => dOpts?.onImport(f, c));
+dq<HTMLButtonElement>('.drawer-full').onclick = () => dOpts?.onFull();
+
+/** Open the drawer showing the course of `current` (the document being written in). */
+export function openDrawer(o: DrawerOptions, current?: Item) {
+  dOpts = o;
+  if (current) {
+    sel = courseById(current.courseId) ? { kind: 'course', id: current.courseId! } : { kind: 'unfiled' };
+    localStorage.setItem('dn-lib-sel', JSON.stringify(sel));
+  }
+  dLevel = 'items';
+  drawer.hidden = false;
+  renderDrawer();
+}
+export function closeDrawer() {
+  drawer.hidden = true;
+  dOpts = null;
+}
+export const drawerOpen = () => !drawer.hidden;
+
+function selInfo(): { title: string; sub: string; items: Item[] } {
+  if (sel.kind === 'course' && courseById(sel.id)) {
+    const c = courseById(sel.id)!;
+    return { title: c.name, sub: semesterById(c.semesterId)?.name ?? '', items: lib.items.filter((i) => i.courseId === c.id).sort(byName) };
+  }
+  if (sel.kind === 'unfiled') return { title: '미분류', sub: '과목에 넣지 않은 자료', items: lib.items.filter((i) => !courseById(i.courseId)).sort(byName) };
+  return {
+    title: '최근',
+    sub: '최근에 열거나 넣은 자료',
+    items: lib.items.slice().sort((a, b) => (b.opened || b.added) - (a.opened || a.added)).slice(0, 40),
+  };
+}
+
+function renderDrawer() {
+  if (!dOpts) return;
+  const title = dq<HTMLDivElement>('.drawer-title');
+  const sub = dq<HTMLDivElement>('.drawer-sub');
+  const back = dq<HTMLButtonElement>('.drawer-back');
+  dBody.replaceChildren();
+  if (dLevel === 'nav') {
+    title.textContent = '서재';
+    sub.textContent = '과목을 고르세요';
+    back.textContent = '›';
+    back.title = '자료 목록';
+    const go = (s: Sel) => {
+      dLevel = 'items';
+      setSel(s);
+    };
+    dBody.append(
+      navButton('최근', null, sel.kind === 'recent', () => go({ kind: 'recent' }), 'top'),
+      navButton('미분류', lib.items.filter((i) => !courseById(i.courseId)).length, sel.kind === 'unfiled', () => go({ kind: 'unfiled' }), 'top'),
+    );
+    for (const s of lib.semesters.slice().sort((a, b) => b.name.localeCompare(a.name, 'ko', { numeric: true }))) {
+      const head = document.createElement('div');
+      head.className = 'nav-sem';
+      head.textContent = s.name;
+      dBody.append(head);
+      for (const c of lib.courses.filter((c) => c.semesterId === s.id).sort(byName)) {
+        dBody.append(
+          navButton(c.name, lib.items.filter((i) => i.courseId === c.id).length, sel.kind === 'course' && sel.id === c.id, () =>
+            go({ kind: 'course', id: c.id }),
+          ),
+        );
+      }
+    }
+    return;
+  }
+  const info = selInfo();
+  title.textContent = info.title;
+  sub.textContent = info.sub;
+  back.textContent = '‹';
+  back.title = '과목 목록';
+  if (!info.items.length) {
+    const e = document.createElement('div');
+    e.className = 'lib-empty';
+    e.textContent = '아직 자료가 없어요.';
+    dBody.append(e);
+    return;
+  }
+  const open = new Set(dOpts.openIds());
+  for (const item of info.items) dBody.append(drawerRow(item, open.has(item.id), sel.kind === 'recent'));
+}
+
+function drawerRow(item: Item, isOpen: boolean, showPath: boolean) {
+  const row = document.createElement('div');
+  row.className = 'drow' + (isOpen ? ' open' : '');
+  const btn = document.createElement('button');
+  btn.className = 'drow-open';
+  const thumb = document.createElement('div');
+  thumb.className = 'drow-thumb';
+  thumbUrl(item).then((u) => {
+    if (!u) return;
+    const img = document.createElement('img');
+    img.src = u;
+    img.alt = '';
+    thumb.append(img);
+  });
+  const text = document.createElement('div');
+  text.className = 'drow-text';
+  const name = document.createElement('div');
+  name.className = 'drow-name';
+  name.textContent = item.name;
+  const meta = document.createElement('div');
+  meta.className = 'drow-meta';
+  meta.textContent = (isOpen ? '열려 있음 · ' : '') + `${item.pages}쪽` + (showPath ? ` · ${itemPath(item)}` : '');
+  text.append(name, meta);
+  btn.append(thumb, text);
+  btn.onclick = () => dOpts?.onOpen(item);
+  const more = document.createElement('button');
+  more.className = 'drow-more';
+  more.textContent = '⋯';
+  more.onclick = () => {
+    const o = dOpts;
+    if (!o) return;
+    openMenu(more, [
+      { label: o.split() ? '반대쪽에 열기' : '나란히 열기', fn: () => o.onBeside(item) },
+      {
+        label: '이름 바꾸기',
+        fn: async () => {
+          const n = await askText('이름 바꾸기', item.name, '바꾸기');
+          if (!n) return;
+          item.name = n;
+          await saveLibrary();
+          o.onChanged();
+          renderDrawer();
+        },
+      },
+      { label: '다른 과목으로 옮기기', fn: () => moveMenu(more, item) },
+    ]);
+  };
+  row.append(btn, more);
+  return row;
 }
