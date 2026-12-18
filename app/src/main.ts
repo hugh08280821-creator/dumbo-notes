@@ -1,6 +1,6 @@
 import './style.css';
 import type { RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { asset, Doc, renderRegion, type DocPage, type Op, type Snap } from './doc';
+import { asset, Doc, renderRegion, snapOf, TEXT_FONT, type DocPage, type Op, type Question, type Snap, type TextItem } from './doc';
 import {
   eraseFromStroke,
   HIGHLIGHT_ALPHA,
@@ -45,7 +45,7 @@ import {
 } from './library';
 import { closePalette, HL_PRESETS, openPalette, PEN_PRESETS } from './palette';
 import { kvDel, kvGet, kvSet, requestPersistence } from './store';
-import { closeMenu } from './ui';
+import { askText, closeMenu, openMenu } from './ui';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -69,6 +69,7 @@ interface Settings {
   eraserSize: number;
   eraserMode: 'stroke' | 'partial';
   lassoMode: 'free' | 'rect';
+  textSize: number;
   finger: boolean;
 }
 const settings: Settings = {
@@ -82,6 +83,7 @@ const settings: Settings = {
   eraserSize: 1,
   eraserMode: 'stroke',
   lassoMode: 'free',
+  textSize: 1,
   finger: false,
   ...JSON.parse(localStorage.getItem('dn-settings2') || '{}'),
 };
@@ -109,7 +111,9 @@ class PageView {
   hlG: SVGGElement;
   penG: SVGGElement;
   uiG: SVGGElement;
-  els = new Map<string, SVGElement>();
+  textLayer: HTMLDivElement;
+  qLayer: HTMLDivElement;
+  els = new Map<string, HTMLElement | SVGElement>();
   built = false;
   visible = false;
   renderedAt = '';
@@ -129,10 +133,15 @@ class PageView {
     this.penG = svgEl('g');
     this.uiG = svgEl('g');
     this.svg.append(this.imgG, this.hlG, this.penG, this.uiG);
+    this.textLayer = document.createElement('div');
+    this.textLayer.className = 'text-layer';
+    this.qLayer = document.createElement('div');
+    this.qLayer.className = 'q-layer';
     const label = document.createElement('span');
     label.className = 'page-no';
-    label.textContent = String(page.index + 1);
-    el.append(this.pdfCanvas, this.svg, label);
+    label.textContent = page.pdf === null ? `${page.index + 1} · 빈 쪽` : String(page.index + 1);
+    el.classList.toggle('blank', page.pdf === null);
+    el.append(this.pdfCanvas, this.svg, this.textLayer, this.qLayer, label);
     this.el = el;
     pageOfEl.set(el, this);
   }
@@ -163,9 +172,15 @@ class PageView {
   set images(v: ImageItem[]) {
     this.page.images = v;
   }
+  get texts() {
+    return this.page.texts;
+  }
+  set texts(v: TextItem[]) {
+    this.page.texts = v;
+  }
 }
 
-const snap = (pv: PageView): Snap => ({ strokes: pv.strokes.slice(), images: pv.images.slice() });
+const snap = (pv: PageView): Snap => snapOf(pv.page);
 
 // ---------- layout ----------
 const dpr = () => Math.min(window.devicePixelRatio || 1, 3);
@@ -231,14 +246,40 @@ function addImage(pv: PageView, im: ImageItem) {
   pv.imgG.append(el);
 }
 
+function textEl(tx: TextItem): HTMLDivElement {
+  const d = document.createElement('div');
+  d.className = 'text-box';
+  d.dataset.id = tx.id;
+  Object.assign(d.style, {
+    left: `${tx.x * 100}%`,
+    top: `${tx.y * 100}%`,
+    width: `${tx.w * 100}%`,
+    fontSize: `calc(var(--pw) * ${tx.size})`,
+    color: tx.color,
+  });
+  d.textContent = tx.text;
+  return d;
+}
+
+function addText(pv: PageView, tx: TextItem) {
+  if (!pv.built) return;
+  const el = textEl(tx);
+  pv.els.set(tx.id, el);
+  pv.textLayer.append(el);
+}
+
 function buildInk(pv: PageView) {
   pv.imgG.replaceChildren();
   pv.hlG.replaceChildren();
   pv.penG.replaceChildren();
+  pv.textLayer.replaceChildren();
   pv.els.clear();
   pv.built = true;
   for (const im of pv.images) addImage(pv, im);
   for (const s of pv.strokes) addInk(pv, s);
+  for (const tx of pv.texts) addText(pv, tx);
+  buildQuestions(pv);
+  if (editing?.pv === pv) pv.els.get(editing.tx.id)?.style.setProperty('visibility', 'hidden');
 }
 
 // ---------- PDF rendering ----------
@@ -251,6 +292,8 @@ function releasePage(pv: PageView) {
   pv.imgG.replaceChildren();
   pv.hlG.replaceChildren();
   pv.penG.replaceChildren();
+  pv.textLayer.replaceChildren();
+  pv.qLayer.replaceChildren();
   pv.els.clear();
   pv.built = false;
 }
@@ -261,7 +304,11 @@ async function renderPage(pv: PageView) {
   const [w, h] = basePixelSize(pv);
   const key = `${w}x${h}`;
   if (pv.renderedAt === key || pv.task) return;
-  const page = await pv.doc.getPage(pv.index);
+  if (pv.page.pdf === null) {
+    pv.renderedAt = key; // blank page: the white page is all there is
+    return;
+  }
+  const page = await pv.doc.getPage(pv.page.pdf);
   if (!pv.visible || !pv.viewer.alive) return;
   // Render into a fresh canvas and swap it in when done, so zooming never flashes white.
   const canvas = document.createElement('canvas');
@@ -300,6 +347,7 @@ function dropDetail(pv: PageView) {
  */
 async function renderDetail(pv: PageView) {
   if (!pv.viewer.alive || !pv.visible) return;
+  if (pv.page.pdf === null) return dropDetail(pv);
   const [fw, fh] = fullPixelSize(pv);
   if (fw * fh <= MAX_BASE_PIXELS * 1.02) return dropDetail(pv);
   const pr = pv.el.getBoundingClientRect();
@@ -317,7 +365,7 @@ async function renderDetail(pv: PageView) {
   const key = `${Math.round(fw)}:${px},${py},${w},${h}`;
   if (key === pv.detailKey) return;
   pv.detailTask?.cancel();
-  const page = await pv.doc.getPage(pv.index);
+  const page = await pv.doc.getPage(pv.page.pdf);
   const canvas = document.createElement('canvas');
   canvas.className = 'pdf-detail';
   canvas.width = w;
@@ -464,12 +512,26 @@ class Viewer {
 
   /** Build the pages once the pane is in the DOM (its width decides their size). */
   mount() {
+    this.buildViews();
+    this.ro.observe(this.scroller);
+  }
+
+  private buildViews() {
     this.views = this.doc.pages.map((p) => new PageView(this, p));
     this.pagesEl.append(...this.views.map((v) => v.el));
     this.lastWidth = this.scroller.clientWidth;
     this.layout();
     for (const pv of this.views) this.observer.observe(pv.el);
-    this.ro.observe(this.scroller);
+  }
+
+  /** Pages were inserted or removed: rebuild the page list, keeping the reading position. */
+  remount() {
+    const top = this.scroller.scrollTop;
+    this.observer.disconnect();
+    for (const pv of this.views) releasePage(pv);
+    this.pagesEl.replaceChildren();
+    this.buildViews();
+    this.scroller.scrollTop = top;
   }
 
   baseWidth() {
@@ -484,6 +546,7 @@ class Viewer {
     for (const pv of this.views) {
       pv.el.style.width = `${w}px`;
       pv.el.style.height = `${(w * pv.hPt) / pv.wPt}px`;
+      pv.el.style.setProperty('--pw', `${w}px`); // text boxes size their font from the page width
     }
     if (this === activeViewer) updateZoomLabel();
   }
@@ -807,7 +870,7 @@ async function goLibrary() {
     mode: 'browse',
     onOpen: (item) => openInPane(0, item),
     onImport: (files, courseId) => importFiles(files, courseId, (item) => openInPane(0, item)),
-  });
+  });  applyUpdate();
 }
 
 /** Choose a document for a pane from the library (the same PDF is allowed too). */
@@ -866,7 +929,7 @@ function toast(text: string, ms = 2600) {
 
 const saveAll = () => {
   rememberPositions();
-  for (const v of viewers) v.doc.save();
+  return Promise.all(viewers.map((v) => v.doc.save()));
 };
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') saveAll();
@@ -875,16 +938,27 @@ window.addEventListener('pagehide', saveAll);
 
 // ---------- undo / redo (per document) ----------
 /** Re-draw pages of `doc` in every pane except the one that already shows the change. */
-function syncViews(doc: Doc, pageIdx: number[], except: Viewer | null = null) {
+function syncViews(doc: Doc, pages: DocPage[], except: Viewer | null = null) {
   for (const v of viewers) {
-    if (v.doc !== doc || v === except) continue;
-    for (const i of pageIdx) if (v.views[i]?.built) buildInk(v.views[i]);
+    if (v.doc !== doc) continue;
+    for (const pv of v.views) {
+      if (!pv.built || !pages.includes(pv.page)) continue;
+      if (v === except) buildQuestions(pv);
+      else buildInk(pv);
+    }
   }
+  refreshQuestionNumbers(doc);
 }
 
-function commit(doc: Doc, changes: Op['changes']) {
+function commit(doc: Doc, changes: NonNullable<Op["changes"]>) {
   const same = <T>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i]);
-  const real = changes.filter((c) => !same(c.before.strokes, c.after.strokes) || !same(c.before.images, c.after.images));
+  const real = changes.filter(
+    (c) =>
+      !same(c.before.strokes, c.after.strokes) ||
+      !same(c.before.images, c.after.images) ||
+      !same(c.before.texts, c.after.texts) ||
+      !same(c.before.questions, c.after.questions),
+  );
   if (!real.length) return;
   doc.undo.push({ changes: real });
   if (doc.undo.length > 200) doc.undo.shift();
@@ -895,12 +969,45 @@ function commit(doc: Doc, changes: Op['changes']) {
 }
 
 function applySnapshot(doc: Doc, op: Op, reverse: boolean) {
-  for (const c of op.changes) {
-    const s = reverse ? c.before : c.after;
-    doc.pages[c.page].strokes = s.strokes.slice();
-    doc.pages[c.page].images = s.images.slice();
+  if (op.layout) {
+    setLayout(doc, (reverse ? op.layout.before : op.layout.after).slice());
   }
-  syncViews(doc, op.changes.map((c) => c.page));
+  for (const c of op.changes ?? []) {
+    const s = reverse ? c.before : c.after;
+    Object.assign(c.page, snapOfCopy(s));
+  }
+  if (op.changes) syncViews(doc, op.changes.map((c) => c.page));
+  doc.changed();
+}
+const snapOfCopy = (s: Snap): Snap => ({
+  strokes: s.strokes.slice(),
+  images: s.images.slice(),
+  texts: s.texts.slice(),
+  questions: s.questions.slice(),
+});
+
+/** Insert or remove pages: every pane showing the document rebuilds its page list. */
+function setLayout(doc: Doc, pages: DocPage[]) {
+  clearSelection();
+  clearCapture();
+  finishEditing();
+  doc.pages = pages;
+  doc.reindex();
+  for (const v of viewers) if (v.doc === doc) v.remount();
+  refreshQuestionNumbers(doc);
+  const item = itemById(doc.id);
+  if (item && item.pages !== pages.length) {
+    item.pages = pages.length;
+    saveLibrary();
+  }
+}
+
+function commitLayout(doc: Doc, before: DocPage[], after: DocPage[]) {
+  doc.undo.push({ layout: { before, after } });
+  if (doc.undo.length > 200) doc.undo.shift();
+  doc.redo = [];
+  setLayout(doc, after.slice());
+  updateUndoButtons();
   doc.changed();
 }
 
@@ -925,6 +1032,7 @@ function redo() {
   updateUndoButtons();
 }
 function updateUndoButtons() {
+  updateQuestionButton();
   const doc = activeViewer?.doc;
   ($('btn-undo') as HTMLButtonElement).disabled = !doc?.undo.length;
   ($('btn-redo') as HTMLButtonElement).disabled = !doc?.redo.length;
@@ -1001,7 +1109,7 @@ interface DragGesture {
   dx: number;
   dy: number;
   k: number;
-  overlay: SVGSVGElement;
+  overlay: HTMLDivElement;
   originX: number; // selection top-left, viewport px
   originY: number;
 }
@@ -1014,7 +1122,15 @@ interface RectGesture {
   end: number[];
   el: SVGRectElement;
 }
-let active: InkGesture | EraseGesture | LassoGesture | RectGesture | DragGesture | null = null;
+interface TextTapGesture {
+  kind: 'texttap';
+  pointerId: number;
+  pv: PageView;
+  pt: number[];
+  x: number;
+  y: number;
+}
+let active: InkGesture | EraseGesture | LassoGesture | RectGesture | DragGesture | TextTapGesture | null = null;
 
 function startInk(e: PointerEvent, pv: PageView) {
   const rect = pv.el.getBoundingClientRect();
@@ -1104,7 +1220,7 @@ function endInk(g: InkGesture, e: PointerEvent) {
   const before = snap(g.pv);
   g.pv.strokes.push(s);
   addInk(g.pv, s);
-  commit(g.pv.doc, [{ page: g.pv.index, before, after: snap(g.pv) }]);
+  commit(g.pv.doc, [{ page: g.pv.page, before, after: snap(g.pv) }]);
   const [bx, by, bw, bh] = strokeBounds(s);
   statusPos.textContent =
     `${g.pv.index + 1}쪽 · x ${Math.round(bx * 100)}% y ${Math.round(by * 100)}% · ` +
@@ -1164,7 +1280,7 @@ function moveErase(g: EraseGesture, e: PointerEvent) {
 
 function endErase(g: EraseGesture) {
   g.cursor.remove();
-  commit(g.pv.doc, [{ page: g.pv.index, before: g.before, after: snap(g.pv) }]);
+  commit(g.pv.doc, [{ page: g.pv.page, before: g.before, after: snap(g.pv) }]);
 }
 
 // ---------- lasso selection ----------
@@ -1179,6 +1295,7 @@ let selection: Selection | null = null;
 interface Clip {
   strokes: Stroke[];
   images: ImageItem[];
+  texts: TextItem[];
   aspect: number; // height / width of the source page
 }
 /**
@@ -1199,6 +1316,7 @@ function liveClip(): Clip | null {
 
 const selectedStrokes = () => (selection ? selection.pv.strokes.filter((s) => selection!.ids.has(s.id)) : []);
 const selectedImages = () => (selection ? selection.pv.images.filter((im) => selection!.ids.has(im.id)) : []);
+const selectedTexts = () => (selection ? selection.pv.texts.filter((t) => selection!.ids.has(t.id)) : []);
 
 function startLasso(e: PointerEvent, pv: PageView) {
   clearSelection();
@@ -1224,17 +1342,45 @@ function endLasso(g: LassoGesture) {
   const ids = new Set([
     ...g.pv.strokes.filter((s) => strokeInLasso(s, g.poly)).map((s) => s.id),
     ...g.pv.images.filter((im) => imageInLasso(im, g.poly)).map((im) => im.id),
+    ...g.pv.texts.filter((t) => imageInLasso(t, g.poly)).map((t) => t.id),
   ]);
   if (ids.size) showSelection(g.pv, ids);
-  else statusPos.textContent = '선택된 필기가 없어요';
+  else showEmptyLasso(g.pv, xs, ys);
+}
+
+/** Nothing written inside the lasso: it can still mark printed PDF content as a question. */
+function showEmptyLasso(pv: PageView, xs: number[], ys: number[]) {
+  clearSelection();
+  const x = clamp01(Math.min(...xs));
+  const y = clamp01(Math.min(...ys));
+  const w = clamp01(Math.max(...xs)) - x;
+  const h = clamp01(Math.max(...ys)) - y;
+  const box = document.createElement('div');
+  box.className = 'sel-box empty';
+  Object.assign(box.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
+  const menu = document.createElement('div');
+  menu.className = 'sel-menu' + (y < 0.12 ? ' below' : '');
+  const b = document.createElement('button');
+  b.innerHTML = `${icons.question}<span>질문</span>`;
+  b.onclick = (ev) => {
+    ev.stopPropagation();
+    clearSelection();
+    addQuestion(pv, [x, y, w, h]);
+  };
+  menu.append(b);
+  box.append(menu);
+  pv.el.append(box);
+  selection = { pv, ids: new Set(), box };
+  statusPos.textContent = '필기는 없어요 · 이 영역을 질문으로 표시할 수 있어요';
 }
 
 function showSelection(pv: PageView, ids: Set<string>) {
   clearSelection();
   const strokes = pv.strokes.filter((s) => ids.has(s.id));
   const images = pv.images.filter((im) => ids.has(im.id));
-  if (!strokes.length && !images.length) return;
-  const [x, y, w, h] = inkBounds(strokes, pv.hPt / pv.wPt, images);
+  const texts = pv.texts.filter((t) => ids.has(t.id));
+  if (!strokes.length && !images.length && !texts.length) return;
+  const [x, y, w, h] = inkBounds(strokes, pv.hPt / pv.wPt, [...images, ...texts]);
   const pad = 0.006;
   const box = document.createElement('div');
   box.className = 'sel-box';
@@ -1263,15 +1409,21 @@ function showSelection(pv: PageView, ids: Set<string>) {
     deleteSelection();
   });
   btn('삭제', icons.trash, () => deleteSelection());
-  if (strokes.length) {
-    btn('색', `<i class="dot" style="--c:${strokes[0].color}"></i>`, (b) =>
-      openPalette(b, strokes.every((s) => s.tool === 'highlighter') ? HL_PRESETS : PEN_PRESETS, strokes[0].color, recolorSelection, '선택한 필기 색'),
+  const first = strokes[0]?.color ?? texts[0]?.color;
+  if (first) {
+    btn('색', `<i class="dot" style="--c:${first}"></i>`, (b) =>
+      openPalette(b, strokes.length && strokes.every((s) => s.tool === 'highlighter') ? HL_PRESETS : PEN_PRESETS, first, recolorSelection, '선택한 필기 색'),
     );
   }
+  btn('질문', icons.question, () => {
+    const r = [x - pad, y - pad * (pv.wPt / pv.hPt), w + pad * 2, h + pad * 2 * (pv.wPt / pv.hPt)];
+    clearSelection();
+    addQuestion(pv, r);
+  });
   box.append(handle, menu);
   pv.el.append(box);
   selection = { pv, ids, box };
-  statusPos.textContent = `${strokes.length + images.length}개 선택됨 · 끌어서 이동, 모서리로 크기 조절`;
+  statusPos.textContent = `${strokes.length + images.length + texts.length}개 선택됨 · 끌어서 이동, 모서리로 크기 조절`;
 }
 
 function clearSelection() {
@@ -1285,7 +1437,7 @@ function clearSelection() {
 function copySelection() {
   if (!selection) return;
   const pv = selection.pv;
-  setClipboard({ strokes: selectedStrokes(), images: selectedImages(), aspect: pv.hPt / pv.wPt });
+  setClipboard({ strokes: selectedStrokes(), images: selectedImages(), texts: selectedTexts(), aspect: pv.hPt / pv.wPt });
   statusPos.textContent = '복사했어요 · 1분 안에 붙여넣을 곳을 손가락으로 톡 치세요';
 }
 
@@ -1297,8 +1449,9 @@ function deleteSelection() {
   clearSelection();
   pv.strokes = pv.strokes.filter((s) => !ids.has(s.id));
   pv.images = pv.images.filter((im) => !ids.has(im.id));
+  pv.texts = pv.texts.filter((t) => !ids.has(t.id));
   buildInk(pv);
-  commit(pv.doc, [{ page: pv.index, before, after: snap(pv) }]);
+  commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
 }
 
 function recolorSelection(color: string) {
@@ -1307,8 +1460,9 @@ function recolorSelection(color: string) {
   const ids = selection.ids;
   const before = snap(pv);
   pv.strokes = pv.strokes.map((s) => (ids.has(s.id) ? { ...s, color } : s));
+  pv.texts = pv.texts.map((t) => (ids.has(t.id) ? { ...t, color } : t));
   buildInk(pv);
-  commit(pv.doc, [{ page: pv.index, before, after: snap(pv) }]);
+  commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
   showSelection(pv, ids);
 }
 
@@ -1319,7 +1473,7 @@ function pasteAt(pv: PageView, tx: number, ty: number) {
   clipAt = Date.now(); // pasting keeps it alive for another round
   const a0 = clipboard.aspect;
   const a1 = pv.hPt / pv.wPt;
-  const [bx, by, bw, bh] = inkBounds(clipboard.strokes, a0, clipboard.images);
+  const [bx, by, bw, bh] = inkBounds(clipboard.strokes, a0, [...clipboard.images, ...clipboard.texts]);
   // Work in page widths (y × aspect) so nothing gets stretched.
   const dX = tx - (bx + bw / 2);
   const dY = ty * a1 - (by + bh / 2) * a0;
@@ -1327,15 +1481,18 @@ function pasteAt(pv: PageView, tx: number, ty: number) {
   const my = (y: number) => (y * a0 + dY) / a1;
   const strokes = clipboard.strokes.map((s) => mapStroke(s, (x, y) => [mx(x), my(y)], 1, false));
   const images = clipboard.images.map((im) => ({ ...im, id: newId(), x: mx(im.x), y: my(im.y), h: (im.h * a0) / a1, t: Date.now() }));
+  const texts = clipboard.texts.map((t) => ({ ...t, id: newId(), x: mx(t.x), y: my(t.y), h: (t.h * a0) / a1, t: Date.now() }));
   const before = snap(pv);
   pv.strokes.push(...strokes);
   pv.images.push(...images);
+  pv.texts.push(...texts);
   if (pv.built) {
     images.forEach((im) => addImage(pv, im));
     strokes.forEach((s) => addInk(pv, s));
+    texts.forEach((t) => addText(pv, t));
   }
-  commit(pv.doc, [{ page: pv.index, before, after: snap(pv) }]);
-  showSelection(pv, new Set([...strokes.map((s) => s.id), ...images.map((im) => im.id)]));
+  commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
+  showSelection(pv, new Set([...strokes, ...images, ...texts].map((x) => x.id)));
 }
 
 function pasteCenter() {
@@ -1468,7 +1625,7 @@ function showCapture(pv: PageView, [x, y, w, h]: number[]) {
     }
     try {
       const key = await putImage(await cap.blob);
-      setClipboard({ strokes: [], images: [{ id: newId(), blob: key, x, y, w, h, t: Date.now() }], aspect: pv.hPt / pv.wPt });
+      setClipboard({ strokes: [], images: [{ id: newId(), blob: key, x, y, w, h, t: Date.now() }], texts: [], aspect: pv.hPt / pv.wPt });
       statusPos.textContent = '복사했어요 · 1분 안에 붙여넣을 곳을 손가락으로 톡 치세요' + (system ? ' (다른 앱에도 붙여넣기 가능)' : '');
       clearCapture();
     } catch (err) {
@@ -1514,13 +1671,21 @@ function startDrag(e: PointerEvent, mode: 'move' | 'scale') {
   const pr = pv.el.getBoundingClientRect();
   const br = selection.box.getBoundingClientRect();
   // Float a copy of the selection above everything so it can travel to another page.
-  const overlay = svgEl('svg', { class: 'drag-overlay', viewBox: `0 0 ${UNITS} ${pv.H}`, preserveAspectRatio: 'none' });
+  const overlay = document.createElement('div');
+  overlay.className = 'drag-overlay';
   Object.assign(overlay.style, { left: `${pr.left}px`, top: `${pr.top}px`, width: `${pr.width}px`, height: `${pr.height}px` });
+  overlay.style.setProperty('--pw', `${pr.width}px`);
   overlay.style.transformOrigin = `${br.left - pr.left}px ${br.top - pr.top}px`;
+  const svg = svgEl('svg', { viewBox: `0 0 ${UNITS} ${pv.H}`, preserveAspectRatio: 'none' });
   const img = svgEl('g');
   const hl = svgEl('g', { opacity: String(HIGHLIGHT_ALPHA) });
   const pen = svgEl('g');
-  overlay.append(img, hl, pen);
+  svg.append(img, hl, pen);
+  overlay.append(svg);
+  for (const t of selectedTexts()) {
+    overlay.append(textEl(t));
+    pv.els.get(t.id)?.style.setProperty('visibility', 'hidden');
+  }
   for (const im of selectedImages()) {
     img.append(imageEl(pv, im));
     pv.els.get(im.id)?.style.setProperty('visibility', 'hidden');
@@ -1537,7 +1702,7 @@ function startDrag(e: PointerEvent, mode: 'move' | 'scale') {
     width: String((br.width / pr.width) * UNITS),
     height: String((br.height / pr.height) * pv.H),
   });
-  overlay.append(outline);
+  svg.append(outline);
   document.body.append(overlay);
   selection.box.style.visibility = 'hidden';
   active = {
@@ -1565,6 +1730,7 @@ function endDrag(g: DragGesture) {
   const ids = selection.ids;
   const strokes = selectedStrokes();
   const images = selectedImages();
+  const texts = selectedTexts();
   const sr = src.el.getBoundingClientRect();
   const br = selection.box.getBoundingClientRect();
   // Where does the middle of the moved selection land?
@@ -1589,7 +1755,12 @@ function endDrag(g: DragGesture) {
     const [x, y] = mapXY(im.x, im.y);
     return { ...im, x, y, w: (im.w * g.k * sr.width) / dr.width, h: (im.h * g.k * sr.height) / dr.height };
   });
-  const changes: Op['changes'] = [];
+  const movedTexts = texts.map((t) => {
+    const [x, y] = mapXY(t.x, t.y);
+    const kw = (g.k * sr.width) / dr.width;
+    return { ...t, x, y, w: t.w * kw, h: (t.h * g.k * sr.height) / dr.height, size: t.size * kw };
+  });
+  const changes: NonNullable<Op['changes']> = [];
   const srcBefore = snap(src);
   const dstBefore = snap(dst);
   clearSelection();
@@ -1599,21 +1770,280 @@ function endDrag(g: DragGesture) {
   }
   src.strokes = src.strokes.filter((s) => !ids.has(s.id));
   src.images = src.images.filter((im) => !ids.has(im.id));
+  src.texts = src.texts.filter((t) => !ids.has(t.id));
   dst.strokes = dst.strokes.concat(moved);
   dst.images = dst.images.concat(movedImages);
+  dst.texts = dst.texts.concat(movedTexts);
   buildInk(src);
   if (dst !== src) buildInk(dst);
   if (dst.doc !== src.doc) {
     // Moved into the other document (side by side): each keeps its own undo.
-    commit(src.doc, [{ page: src.index, before: srcBefore, after: snap(src) }]);
-    commit(dst.doc, [{ page: dst.index, before: dstBefore, after: snap(dst) }]);
+    commit(src.doc, [{ page: src.page, before: srcBefore, after: snap(src) }]);
+    commit(dst.doc, [{ page: dst.page, before: dstBefore, after: snap(dst) }]);
   } else {
-    changes.push({ page: src.index, before: srcBefore, after: snap(src) });
-    if (dst.page !== src.page) changes.push({ page: dst.index, before: dstBefore, after: snap(dst) });
+    changes.push({ page: src.page, before: srcBefore, after: snap(src) });
+    if (dst.page !== src.page) changes.push({ page: dst.page, before: dstBefore, after: snap(dst) });
     commit(src.doc, changes);
   }
   setActive(dst.viewer);
   showSelection(dst, ids);
+}
+
+// ---------- text boxes ----------
+const TEXT_SIZES = [0.016, 0.022, 0.032]; // font size, fraction of page width
+interface Editing {
+  pv: PageView;
+  tx: TextItem;
+  isNew: boolean;
+  el: HTMLTextAreaElement;
+  before: Snap;
+}
+let editing: Editing | null = null;
+let editEndedBy = -1;
+
+const textAt = (pv: PageView, [x, y]: number[]) =>
+  pv.texts
+    .slice()
+    .reverse()
+    .find((t) => x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + Math.max(t.h, 0.02));
+
+/** Text tool tap: edit the box under the tap, or start a new one there. */
+function textTap(pv: PageView, pt: number[]) {
+  finishEditing();
+  clearSelection();
+  const hit = textAt(pv, pt);
+  if (hit) return editText(pv, hit, false);
+  const size = TEXT_SIZES[settings.textSize];
+  const aspect = pv.hPt / pv.wPt;
+  const tx: TextItem = {
+    id: newId(),
+    x: clamp01(Math.min(pt[0], 0.97 - 0.3)),
+    y: clamp01(pt[1] - (size * 0.8) / aspect),
+    w: Math.min(0.45, Math.max(0.3, 0.97 - pt[0])),
+    h: 0,
+    text: '',
+    size,
+    color: settings.penColors[settings.penIdx],
+    t: Date.now(),
+  };
+  editText(pv, tx, true);
+}
+
+function editText(pv: PageView, tx: TextItem, isNew: boolean) {
+  const el = document.createElement('textarea');
+  el.className = 'text-editor';
+  el.value = tx.text;
+  el.placeholder = '입력…';
+  el.rows = 1;
+  el.spellcheck = false;
+  Object.assign(el.style, {
+    left: `${tx.x * 100}%`,
+    top: `${tx.y * 100}%`,
+    width: `${tx.w * 100}%`,
+    fontSize: `calc(var(--pw) * ${tx.size})`,
+    color: tx.color,
+  });
+  const grow = () => {
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  };
+  el.addEventListener('input', grow);
+  el.addEventListener('blur', () => finishEditing());
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') el.blur();
+  });
+  pv.els.get(tx.id)?.style.setProperty('visibility', 'hidden');
+  pv.textLayer.append(el);
+  editing = { pv, tx, isNew, el, before: snap(pv) };
+  grow();
+  el.focus(); // same tap: iPad shows the keyboard (or Scribble with the pencil)
+  statusPos.textContent = '글자를 입력하세요 · 바깥을 누르면 끝나요';
+}
+
+function finishEditing() {
+  const ed = editing;
+  if (!ed) return;
+  editing = null;
+  const { pv, tx, el } = ed;
+  const text = el.value.replace(/\s+$/, '');
+  const pageH = pv.el.getBoundingClientRect().height || 1;
+  const h = el.getBoundingClientRect().height / pageH;
+  el.remove();
+  const updated: TextItem = { ...tx, text, h, color: el.style.color || tx.color };
+  if (!text) {
+    pv.texts = pv.texts.filter((t) => t.id !== tx.id);
+  } else if (ed.isNew) {
+    pv.texts = pv.texts.concat(updated);
+  } else {
+    pv.texts = pv.texts.map((t) => (t.id === tx.id ? updated : t));
+  }
+  if (pv.built) buildInk(pv);
+  commit(pv.doc, [{ page: pv.page, before: ed.before, after: snap(pv) }]);
+}
+
+/** Toolbar colour/size changes also apply to the box being typed in. */
+function styleEditing(patch: Partial<Pick<TextItem, 'size' | 'color'>>) {
+  if (!editing) return;
+  Object.assign(editing.tx, patch);
+  if (patch.size) editing.el.style.fontSize = `calc(var(--pw) * ${patch.size})`;
+  if (patch.color) editing.el.style.color = patch.color;
+  editing.el.dispatchEvent(new Event('input'));
+}
+
+// ---------- questions (for Claude) ----------
+/** Number questions through the document: page order, then when they were made. */
+function questionNumbers(doc: Doc) {
+  const n = new Map<string, number>();
+  for (const p of doc.pages) for (const q of p.questions.slice().sort((a, b) => a.t - b.t)) n.set(q.id, n.size + 1);
+  return n;
+}
+
+function buildQuestions(pv: PageView) {
+  pv.qLayer.replaceChildren();
+  if (!pv.page.questions.length) return;
+  const nums = questionNumbers(pv.doc);
+  for (const q of pv.page.questions) {
+    const box = document.createElement('div');
+    box.className = 'q-mark';
+    Object.assign(box.style, { left: `${q.x * 100}%`, top: `${q.y * 100}%`, width: `${q.w * 100}%`, height: `${q.h * 100}%` });
+    const badge = document.createElement('button');
+    badge.className = 'q-badge';
+    badge.innerHTML = `<b>Q${nums.get(q.id)}</b>`;
+    if (q.note) {
+      const note = document.createElement('span');
+      note.textContent = q.note;
+      badge.append(note);
+    }
+    // pointerup, not click: the pencil's touches are cancelled on the page, so it never clicks.
+    badge.addEventListener('pointerup', (e) => {
+      e.stopPropagation();
+      questionMenu(pv, q, badge);
+    });
+    box.append(badge);
+    pv.qLayer.append(box);
+  }
+}
+
+function refreshQuestionNumbers(doc: Doc) {
+  for (const v of viewers) if (v.doc === doc) for (const pv of v.views) if (pv.built) buildQuestions(pv);
+  updateQuestionButton();
+}
+
+async function addQuestion(pv: PageView, [x, y, w, h]: number[]) {
+  const before = snap(pv);
+  const q: Question = { id: newId(), x: clamp01(x), y: clamp01(y), w, h, note: '', t: Date.now() };
+  pv.page.questions = pv.page.questions.concat(q);
+  commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
+  buildQuestions(pv);
+  const n = questionNumbers(pv.doc).get(q.id);
+  const note = await askText(`Q${n} 메모 (안 써도 돼요)`, '', '저장', { optional: true, placeholder: '궁금한 점을 적거나 비워 두세요' });
+  if (note) setQuestionNote(pv.doc, pv.page, q.id, note);
+  statusPos.textContent = `Q${n} 표시했어요 · 나중에 Claude가 이 영역을 보고 답해요`;
+}
+
+function setQuestionNote(doc: Doc, page: DocPage, id: string, note: string) {
+  const before = snapOf(page);
+  page.questions = page.questions.map((q) => (q.id === id ? { ...q, note } : q));
+  commit(doc, [{ page, before, after: snapOf(page) }]);
+  syncViews(doc, [page]);
+}
+
+function questionMenu(pv: PageView, q: Question, anchor: Element) {
+  const n = questionNumbers(pv.doc).get(q.id);
+  openMenu(
+    anchor,
+    [
+      {
+        label: q.note ? '메모 고치기' : '메모 쓰기',
+        fn: async () => {
+          const note = await askText(`Q${n} 메모`, q.note, '저장', { optional: true, placeholder: '궁금한 점' });
+          if (note !== null) setQuestionNote(pv.doc, pv.page, q.id, note);
+        },
+      },
+      {
+        label: '질문 표시 지우기',
+        danger: true,
+        fn: () => {
+          const before = snap(pv);
+          pv.page.questions = pv.page.questions.filter((x) => x.id !== q.id);
+          commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
+          syncViews(pv.doc, [pv.page]);
+        },
+      },
+    ],
+    q.note ? `Q${n} · ${q.note}` : `Q${n}`,
+  );
+}
+
+function updateQuestionButton() {
+  const doc = activeViewer?.doc;
+  const n = doc ? doc.pages.reduce((k, p) => k + p.questions.length, 0) : 0;
+  const b = $('btn-questions');
+  b.dataset.count = n ? String(n) : '';
+}
+
+/** Toolbar Q: every question in the document in front; tap one to go there. */
+function questionList(anchor: Element) {
+  const v = activeViewer;
+  if (!v) return;
+  const nums = questionNumbers(v.doc);
+  const items = v.doc.pages.flatMap((p) =>
+    p.questions
+      .slice()
+      .sort((a, b) => a.t - b.t)
+      .map((q) => ({
+        label: `Q${nums.get(q.id)} · ${p.index + 1}쪽${q.note ? ' · ' + q.note : ''}`,
+        fn: () => {
+          const pv = v.views[p.index];
+          v.scroller.scrollTop = pv.el.offsetTop + q.y * pv.el.offsetHeight - 80;
+        },
+      })),
+  );
+  if (!items.length) {
+    openMenu(anchor, [{ label: '올가미로 둘러서 「질문」을 누르면 표시돼요', fn: () => {} }], '질문 없음');
+    return;
+  }
+  openMenu(anchor, items, `${v.item.name} · 질문 ${items.length}개`);
+}
+
+// ---------- blank pages ----------
+function pageMenu(anchor: Element) {
+  const v = activeViewer;
+  const pv = v?.centerPage();
+  if (!v || !pv) return;
+  const items = [{ label: `${pv.index + 1}쪽 뒤에 빈 쪽 넣기`, fn: () => insertBlank(v, pv) }];
+  if (pv.page.pdf === null) {
+    items.push({ label: `${pv.index + 1}쪽(빈 쪽) 지우기`, fn: () => deleteBlank(v, pv) });
+  }
+  items.push({ label: '필기 데이터 내보내기 (JSON)', fn: exportJson });
+  openMenu(anchor, items, `${pv.index + 1}쪽`);
+}
+
+function insertBlank(v: Viewer, after: PageView) {
+  const doc = v.doc;
+  const { wPt, hPt, H } = after.page;
+  const page: DocPage = {
+    id: newId(), pdf: null, index: 0, wPt, hPt, H,
+    strokes: [], images: [], texts: [], questions: [],
+  };
+  const before = doc.pages.slice();
+  const next = before.slice();
+  next.splice(after.index + 1, 0, page);
+  commitLayout(doc, before, next);
+  const nv = v.views[page.index];
+  if (nv) v.scroller.scrollTop = nv.el.offsetTop - 12;
+  statusPos.textContent = `${page.index + 1}쪽에 빈 쪽을 넣었어요`;
+}
+
+function deleteBlank(v: Viewer, pv: PageView) {
+  const doc = v.doc;
+  const before = doc.pages.slice();
+  commitLayout(
+    doc,
+    before,
+    before.filter((p) => p !== pv.page),
+  );
+  toast('빈 쪽을 지웠어요 · 실행취소로 되돌릴 수 있어요');
 }
 
 // ---------- pointer routing ----------
@@ -1630,10 +2060,13 @@ let tap: { id: number; x: number; y: number; t: number; hadUi: boolean } | null 
 let downHadUi = false;
 
 function onPointerDown(e: PointerEvent) {
-  downHadUi = !!(selection || captureBox || pasteMenu);
-  hidePasteMenu();
-  if (active) return;
   const target = e.target as Element;
+  if (target.closest('.text-editor, .q-badge')) return; // typing, or a question badge
+  downHadUi = !!(selection || captureBox || pasteMenu || editing) || editEndedBy === e.pointerId;
+  editEndedBy = -1;
+  hidePasteMenu();
+  finishEditing();
+  if (active) return;
   const pane = viewers.find((v) => v.root.contains(target));
   if (pane && pane !== activeViewer) setActive(pane);
   if (target.closest('.sel-menu')) return; // menu buttons handle their own taps
@@ -1660,7 +2093,10 @@ function onPointerDown(e: PointerEvent) {
   capture(e.pointerId);
   closePalette();
   clearCapture();
-  if (settings.tool === 'lasso' && settings.lassoMode === 'rect') {
+  if (settings.tool === 'text') {
+    clearSelection();
+    active = { kind: 'texttap', pointerId: e.pointerId, pv, pt: norm(e, pv.el.getBoundingClientRect()), x: e.clientX, y: e.clientY };
+  } else if (settings.tool === 'lasso' && settings.lassoMode === 'rect') {
     clearSelection();
     startRect(e, pv);
   } else if (settings.tool === 'lasso') startLasso(e, pv);
@@ -1678,6 +2114,7 @@ function onPointerMove(e: PointerEvent) {
   else if (active.kind === 'erase') moveErase(active, e);
   else if (active.kind === 'lasso') moveLasso(active, e);
   else if (active.kind === 'rect') moveRect(active, e);
+  else if (active.kind === 'texttap') return;
   else moveDrag(active, e);
 }
 
@@ -1693,7 +2130,9 @@ function onPointerUp(e: PointerEvent) {
       return;
     }
     const pv = pageAt(document.elementFromPoint(e.clientX, e.clientY));
-    if (pv) tapAt(pv, norm(e, pv.el.getBoundingClientRect()));
+    if (!pv) return;
+    if (settings.tool === 'text') textTap(pv, norm(e, pv.el.getBoundingClientRect()));
+    else tapAt(pv, norm(e, pv.el.getBoundingClientRect()));
     return;
   }
   if (!active || e.pointerId !== active.pointerId) return;
@@ -1703,7 +2142,9 @@ function onPointerUp(e: PointerEvent) {
   else if (g.kind === 'erase') endErase(g);
   else if (g.kind === 'lasso') endLasso(g);
   else if (g.kind === 'rect') endRect(g);
-  else endDrag(g);
+  else if (g.kind === 'texttap') {
+    if (e.type === 'pointerup' && !downHadUi && Math.hypot(e.clientX - g.x, e.clientY - g.y) < 12) textTap(g.pv, g.pt);
+  } else endDrag(g);
 }
 
 workspace.addEventListener('pointerdown', onPointerDown);
@@ -1727,7 +2168,7 @@ document.addEventListener('contextmenu', (e) => {
 });
 
 // ---------- toolbar ----------
-const TOOL_NAMES: Record<Tool, string> = { pen: '잉크펜 (필압)', ballpoint: '볼펜 (일정한 굵기)', highlighter: '형광펜', eraser: '지우개', lasso: '올가미' };
+const TOOL_NAMES: Record<Tool, string> = { pen: '잉크펜 (필압)', ballpoint: '볼펜 (일정한 굵기)', highlighter: '형광펜', eraser: '지우개', lasso: '올가미', text: '텍스트' };
 
 function sizeButtons(sizes: number, current: number, onPick: (i: number) => void, labels = ['가늘게', '보통', '굵게']) {
   const wrap = document.createElement('div');
@@ -1753,7 +2194,7 @@ function renderToolbar() {
   const ctx = $('tool-options');
   ctx.replaceChildren();
   const tool = settings.tool;
-  if (tool === 'pen' || tool === 'ballpoint' || tool === 'highlighter') {
+  if (tool === 'pen' || tool === 'ballpoint' || tool === 'highlighter' || tool === 'text') {
     const isHl = tool === 'highlighter';
     const colors = isHl ? settings.hlColors : settings.penColors;
     const idx = isHl ? settings.hlIdx : settings.penIdx;
@@ -1770,17 +2211,30 @@ function renderToolbar() {
           else settings.penIdx = i;
           saveSettings();
           renderToolbar();
+          if (tool === 'text') styleEditing({ color: c });
           return;
         }
         openPalette(b, isHl ? HL_PRESETS : PEN_PRESETS, c, (picked) => {
           colors[i] = picked;
           saveSettings();
           renderToolbar();
+          if (tool === 'text') styleEditing({ color: picked });
         });
       };
       sw.append(b);
     });
     ctx.append(sw, sep());
+    if (tool === 'text') {
+      ctx.append(
+        sizeButtons(3, settings.textSize, (i) => {
+          settings.textSize = i;
+          saveSettings();
+          renderToolbar();
+          styleEditing({ size: TEXT_SIZES[i] });
+        }, ['작은 글씨', '보통 글씨', '큰 글씨']),
+      );
+      return;
+    }
     ctx.append(
       sizeButtons(3, isHl ? settings.hlSize : settings.penSize, (i) => {
         if (isHl) settings.hlSize = i;
@@ -1856,8 +2310,29 @@ $('btn-redo').innerHTML = icons.redo;
 $('btn-zoom-in').innerHTML = icons.zoomIn;
 $('btn-zoom-out').innerHTML = icons.zoomOut;
 $('btn-finger').innerHTML = icons.finger;
-$('btn-export').innerHTML = icons.export;
 $('btn-split').innerHTML = icons.split;
+$('btn-page').innerHTML = icons.page;
+$('btn-questions').innerHTML = icons.question;
+$('btn-page').onclick = (e) => pageMenu(e.currentTarget as Element);
+$('btn-questions').onclick = (e) => questionList(e.currentTarget as Element);
+// Any tap outside the box being typed in ends the typing (blur alone is not reliable everywhere),
+// except colours/sizes, which restyle it.
+document.addEventListener(
+  'pointerdown',
+  (e) => {
+    const t = e.target as Element;
+    if (editing && !t.closest('.text-editor, #tool-options, .palette')) {
+      editEndedBy = e.pointerId; // this tap only closes the box; it doesn't start another
+      finishEditing();
+    }
+  },
+  true,
+);
+// Tapping colours/sizes while typing must not end the typing.
+document.addEventListener('mousedown', (e) => {
+  const t = e.target as Element;
+  if (editing && t.closest('#tool-options, .palette') && !t.closest('input')) e.preventDefault();
+});
 $('btn-library').innerHTML = `${icons.library}<span>서재</span>`;
 $('btn-undo').onclick = undo;
 $('btn-redo').onclick = redo;
@@ -1946,19 +2421,22 @@ window.addEventListener('drop', (e) => {
 });
 
 // Preview of what Claude will receive later: every stroke with its page and normalized position.
-$('btn-export').onclick = () => {
+function exportJson() {
   const v = activeViewer;
   if (!v) return;
   const out = {
     document: v.item.name,
     coordinateSystem: 'x, y normalized to page width/height (0..1), origin top-left',
     pages: v.doc.pages
-      .filter((p) => p.strokes.length || p.images.length)
+      .filter((p) => p.strokes.length || p.images.length || p.texts.length || p.questions.length)
       .map((p) => ({
         page: p.index + 1,
+        pdfPage: p.pdf === null ? null : p.pdf + 1, // null = inserted blank page
         sizePt: [p.wPt, p.hPt],
         strokes: p.strokes.map((s) => ({ id: s.id, tool: s.tool, color: s.color, bbox: strokeBounds(s), points: s.points })),
         images: p.images.map((im) => ({ id: im.id, bbox: [im.x, im.y, im.w, im.h] })),
+        texts: p.texts.map((t) => ({ id: t.id, bbox: [t.x, t.y, t.w, t.h], text: t.text })),
+        questions: p.questions.map((q) => ({ id: q.id, bbox: [q.x, q.y, q.w, q.h], note: q.note })),
       })),
   };
   const url = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
@@ -1967,7 +2445,7 @@ $('btn-export').onclick = () => {
   a.download = `${v.item.name || 'notes'}.ink.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
-};
+}
 
 window.addEventListener('keydown', (e) => {
   if ((e.target as Element).closest?.('input, textarea, dialog')) return;
@@ -2023,6 +2501,47 @@ async function migrate() {
   if (last) await kvDel('lastPdf');
 }
 
+// ---------- offline app (service worker) ----------
+let swReg: ServiceWorkerRegistration | null = null;
+let reloading = false;
+
+/** Switch to a downloaded new version, but only at a calm moment: reload restores the open panes. */
+async function applyUpdate() {
+  const waiting = swReg?.waiting;
+  if (!waiting || active || editing) return;
+  await saveAll();
+  waiting.postMessage('skipWaiting');
+}
+
+function setupOffline() {
+  if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloading || !hadController) return;
+    reloading = true;
+    location.reload();
+  });
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker
+    .register('./sw.js')
+    .then((reg) => {
+      swReg = reg;
+      if (reg.waiting && libraryVisible()) applyUpdate();
+      reg.addEventListener('updatefound', () => {
+        const w = reg.installing;
+        w?.addEventListener('statechange', () => {
+          if (w.state === 'installed' && navigator.serviceWorker.controller) {
+            toast('새 버전을 받았어요 · 서재로 가거나 앱을 다시 열면 적용돼요', 4000);
+            if (libraryVisible()) applyUpdate();
+          }
+        });
+      });
+    })
+    .catch((err) => console.warn('service worker', err));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') swReg?.update().catch(() => {});
+  });
+}
+
 async function boot() {
   renderToolbar();
   updateUndoButtons();
@@ -2035,6 +2554,7 @@ async function boot() {
   if (!items.length) return goLibrary();
   for (const [slot, item] of items.slice(0, 2).entries()) await openInPane(slot, item);
 }
+setupOffline();
 boot().catch((err) => {
   statusPos.textContent = '시작하지 못했어요: ' + (err as Error).message;
 });

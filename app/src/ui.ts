@@ -93,7 +93,13 @@ function buttons(d: HTMLElement, ok: string, danger: boolean, onOk: () => void, 
   d.append(row);
 }
 
-export function askText(title: string, value = '', ok = '확인'): Promise<string | null> {
+/** With `optional`, an empty answer is allowed and comes back as ''. */
+export function askText(
+  title: string,
+  value = '',
+  ok = '확인',
+  opts: { optional?: boolean; placeholder?: string } = {},
+): Promise<string | null> {
   return dialog((d, done) => {
     const form = document.createElement('form');
     const h = document.createElement('h2');
@@ -101,9 +107,10 @@ export function askText(title: string, value = '', ok = '확인'): Promise<strin
     const input = document.createElement('input');
     input.value = value;
     input.autocomplete = 'off';
+    if (opts.placeholder) input.placeholder = opts.placeholder;
     const submit = () => {
       const v = input.value.trim();
-      if (v) done(v);
+      if (v || opts.optional) done(v);
     };
     form.onsubmit = (e) => {
       e.preventDefault();

@@ -1,7 +1,7 @@
 import { getStroke, type StrokeOptions } from 'perfect-freehand';
 
 export type InkTool = 'pen' | 'ballpoint' | 'highlighter';
-export type Tool = InkTool | 'eraser' | 'lasso';
+export type Tool = InkTool | 'eraser' | 'lasso' | 'text';
 
 /**
  * One stroke. Coordinates are normalized to the page: x / pageWidth, y / pageHeight,
@@ -172,12 +172,20 @@ export interface ImageItem {
   t: number;
 }
 
-export function imageInLasso(im: ImageItem, poly: number[][]): boolean {
+/** Anything with a normalized rectangle (images, text boxes). */
+export interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export function imageInLasso(im: Box, poly: number[][]): boolean {
   return pointInPolygon(im.x + im.w / 2, im.y + im.h / 2, poly);
 }
 
 /** Bounds of several strokes (including their ink width) and images. */
-export function inkBounds(strokes: Stroke[], aspect: number, images: ImageItem[] = []): [number, number, number, number] {
+export function inkBounds(strokes: Stroke[], aspect: number, images: Box[] = []): [number, number, number, number] {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const im of images) {
     x0 = Math.min(x0, im.x);

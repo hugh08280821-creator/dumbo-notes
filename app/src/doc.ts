@@ -21,25 +21,74 @@ export function loadPdf(data: ArrayBuffer) {
   });
 }
 
+/** Typed text placed on a page. Position, width and font size are fractions of the page width/height. */
+export interface TextItem {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number; // measured when editing ends
+  text: string;
+  size: number; // font size as a fraction of page width
+  color: string;
+  t: number;
+}
+
+/** A region marked "질문" for Claude, with an optional memo. */
+export interface Question {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  note: string;
+  t: number;
+}
+
 export interface DocPage {
-  index: number;
+  id: string; // stable: PDF pages are "p<n>", inserted blank pages get a random id
+  pdf: number | null; // 0-based PDF page, or null for a blank page
+  index: number; // position in the document right now
   wPt: number;
   hPt: number;
   H: number; // ink box height in UNITS
   strokes: Stroke[];
   images: ImageItem[];
+  texts: TextItem[];
+  questions: Question[];
 }
 
 /** Undo works on whole-page snapshots: simple and right for every kind of edit. */
 export interface Snap {
   strokes: Stroke[];
   images: ImageItem[];
+  texts: TextItem[];
+  questions: Question[];
 }
 export interface Op {
-  changes: { page: number; before: Snap; after: Snap }[];
+  changes?: { page: DocPage; before: Snap; after: Snap }[];
+  layout?: { before: DocPage[]; after: DocPage[] }; // pages inserted or removed
 }
 
-type Saved = { pages: Record<number, Stroke[] | { s: Stroke[]; i: ImageItem[] }> };
+export const snapOf = (p: DocPage): Snap => ({
+  strokes: p.strokes.slice(),
+  images: p.images.slice(),
+  texts: p.texts.slice(),
+  questions: p.questions.slice(),
+});
+
+interface SavedPage {
+  s?: Stroke[];
+  i?: ImageItem[];
+  x?: TextItem[];
+  q?: Question[];
+}
+type Saved = {
+  v?: number;
+  layout?: { id: string; pdf: number | null; w: number; h: number }[];
+  // v1: index → strokes, v2: index → {s, i}, v3: page id → {s, i, x, q}
+  pages: Record<string, Stroke[] | SavedPage>;
+};
 
 export class Doc {
   undo: Op[] = [];
@@ -65,7 +114,6 @@ export class Doc {
     const pdf = await task.promise;
     const key = 'ink:' + (pdf.fingerprints[0] ?? id);
     const doc = new Doc(id, name, key, pdf, task);
-    // v1 saved a bare stroke list per page; v2 saves { s: strokes, i: images }.
     const saved = await kvGet<Saved>(key);
     const sizes = await Promise.all(
       Array.from({ length: pdf.numPages }, async (_, i) => {
@@ -73,14 +121,29 @@ export class Doc {
         return [vp.width, vp.height];
       }),
     );
-    doc.pages = sizes.map(([wPt, hPt], index) => {
-      const p = saved?.pages?.[index];
-      const sp = !p ? { s: [], i: [] } : Array.isArray(p) ? { s: p, i: [] } : { s: p.s ?? [], i: p.i ?? [] };
-      return { index, wPt, hPt, H: (UNITS * hPt) / wPt, strokes: sp.s, images: sp.i };
+    // Older saves were keyed by page number and had no inserted pages.
+    const v3 = (saved?.v ?? 1) >= 3 && saved?.layout;
+    const layout = v3
+      ? saved!.layout!.filter((l) => l.pdf === null || l.pdf < pdf.numPages)
+      : sizes.map((_, i) => ({ id: 'p' + i, pdf: i, w: 0, h: 0 }));
+    doc.pages = layout.map((l, index) => {
+      const raw = saved?.pages?.[v3 ? l.id : String(l.pdf)];
+      const sp: SavedPage = !raw ? {} : Array.isArray(raw) ? { s: raw } : raw;
+      const [wPt, hPt] = l.pdf === null ? [l.w, l.h] : sizes[l.pdf];
+      return {
+        id: l.id, pdf: l.pdf, index, wPt, hPt, H: (UNITS * hPt) / wPt,
+        strokes: sp.s ?? [], images: sp.i ?? [], texts: sp.x ?? [], questions: sp.q ?? [],
+      };
     });
     return doc;
   }
 
+  /** After pages were inserted or removed. */
+  reindex() {
+    this.pages.forEach((p, i) => (p.index = i));
+  }
+
+  /** PDF page by 0-based PDF page number (not document position: blank pages have none). */
   getPage(i: number) {
     let p = this.pageCache.get(i);
     if (!p) {
@@ -106,9 +169,14 @@ export class Doc {
     if (this.saving) return this.saving;
     if (!this.dirty) return Promise.resolve();
     this.dirty = false;
-    const data: Record<number, { s: Stroke[]; i: ImageItem[] }> = {};
-    for (const p of this.pages) if (p.strokes.length || p.images.length) data[p.index] = { s: p.strokes, i: p.images };
-    this.saving = kvSet(this.key, { v: 2, name: this.name, updated: Date.now(), pages: data })
+    const data: Record<string, SavedPage> = {};
+    for (const p of this.pages) {
+      if (p.strokes.length || p.images.length || p.texts.length || p.questions.length) {
+        data[p.id] = { s: p.strokes, i: p.images, x: p.texts, q: p.questions };
+      }
+    }
+    const layout = this.pages.map((p) => ({ id: p.id, pdf: p.pdf, w: p.wPt, h: p.hPt }));
+    this.saving = kvSet(this.key, { v: 3, name: this.name, updated: Date.now(), layout, pages: data })
       .then(() => Doc.status('이 기기에 저장됨'))
       .catch((err: Error) => {
         this.dirty = true;
@@ -140,7 +208,6 @@ export async function renderRegion(
   quality?: number,
 ): Promise<Blob> {
   const pg = doc.pages[index];
-  const page = await doc.getPage(index);
   const scale = Math.min(6, longSide / Math.max(w * pg.wPt, h * pg.hPt)); // px per pt
   const W = Math.max(1, Math.round(w * pg.wPt * scale));
   const Hpx = Math.max(1, Math.round(h * pg.hPt * scale));
@@ -149,8 +216,14 @@ export async function renderRegion(
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = Hpx;
-  await page.render({ canvas, viewport: page.getViewport({ scale }), transform: [1, 0, 0, 1, -ox, -oy], background: '#ffffff' }).promise;
   const ctx = canvas.getContext('2d')!;
+  if (pg.pdf === null) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, Hpx);
+  } else {
+    const page = await doc.getPage(pg.pdf);
+    await page.render({ canvas, viewport: page.getViewport({ scale }), transform: [1, 0, 0, 1, -ox, -oy], background: '#ffffff' }).promise;
+  }
   for (const im of pg.images) {
     const b = await imageBlob(im.blob);
     if (!b) continue;
@@ -178,9 +251,38 @@ export async function renderRegion(
   ctx.globalAlpha = 1;
   hl.width = hl.height = 0;
   paint(ctx, (s) => s.tool !== 'highlighter');
+  const pw = pg.wPt * scale;
+  for (const tx of pg.texts) drawText(ctx, tx, pw, tx.x * pw - ox, tx.y * pg.hPt * scale - oy);
   const blob = await new Promise<Blob>((res, rej) =>
     canvas.toBlob((b) => (b ? res(b) : rej(new Error('이미지 생성 실패'))), type, quality),
   );
   canvas.width = canvas.height = 0;
   return blob;
+}
+
+export const TEXT_FONT = "-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Segoe UI', sans-serif";
+export const TEXT_LINE = 1.3;
+export const TEXT_PAD = 0.15; // padding in em, same as on screen
+
+/** Paint a text box the way it looks on screen (wrapped to its width). */
+function drawText(ctx: CanvasRenderingContext2D, tx: TextItem, pw: number, x: number, y: number) {
+  const fs = tx.size * pw;
+  const pad = fs * TEXT_PAD;
+  const maxW = tx.w * pw - pad * 2;
+  ctx.font = `${fs}px ${TEXT_FONT}`;
+  ctx.fillStyle = tx.color;
+  ctx.textBaseline = 'top';
+  let line = 0;
+  for (const para of tx.text.split('\n')) {
+    let cur = '';
+    for (const ch of Array.from(para)) {
+      if (cur && ctx.measureText(cur + ch).width > maxW) {
+        ctx.fillText(cur, x + pad, y + pad + line * fs * TEXT_LINE + fs * (TEXT_LINE - 1) / 2);
+        line++;
+        cur = ch.trimStart();
+      } else cur += ch;
+    }
+    ctx.fillText(cur, x + pad, y + pad + line * fs * TEXT_LINE + fs * (TEXT_LINE - 1) / 2);
+    line++;
+  }
 }
