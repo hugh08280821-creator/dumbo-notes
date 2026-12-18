@@ -158,9 +158,33 @@ export function strokeBounds(s: Stroke): [number, number, number, number] {
   return [x0, y0, x1 - x0, y1 - y0];
 }
 
-/** Bounds of several strokes including their ink width. */
-export function inkBounds(strokes: Stroke[], aspect: number): [number, number, number, number] {
+/**
+ * A picture placed on a page (e.g. a pasted capture). Position and size are normalized
+ * to the page like strokes; `blob` is the key of the PNG stored on this device.
+ */
+export interface ImageItem {
+  id: string;
+  blob: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  t: number;
+}
+
+export function imageInLasso(im: ImageItem, poly: number[][]): boolean {
+  return pointInPolygon(im.x + im.w / 2, im.y + im.h / 2, poly);
+}
+
+/** Bounds of several strokes (including their ink width) and images. */
+export function inkBounds(strokes: Stroke[], aspect: number, images: ImageItem[] = []): [number, number, number, number] {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const im of images) {
+    x0 = Math.min(x0, im.x);
+    y0 = Math.min(y0, im.y);
+    x1 = Math.max(x1, im.x + im.w);
+    y1 = Math.max(y1, im.y + im.h);
+  }
   for (const s of strokes) {
     const [bx, by, bw, bh] = strokeBounds(s);
     const px = s.size / 2;

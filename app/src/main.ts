@@ -6,6 +6,7 @@ import {
   eraseFromStroke,
   HIGHLIGHT_ALPHA,
   hitStroke,
+  imageInLasso,
   inkBounds,
   linePoints,
   mapStroke,
@@ -15,11 +16,13 @@ import {
   strokeD,
   strokeInLasso,
   UNITS,
+  type ImageItem,
   type InkTool,
   type Stroke,
   type Tool,
 } from './ink';
 import { icons } from './icons';
+import { imageBlob, imageURL, putImage } from './images';
 import { closePalette, HL_PRESETS, openPalette, PEN_PRESETS } from './palette';
 import { kvGet, kvSet, requestPersistence } from './store';
 
@@ -32,7 +35,7 @@ const PEN_SIZES = [0.0018, 0.003, 0.005]; // fraction of page width
 const HL_SIZES = [0.012, 0.018, 0.026];
 const ERASER_SIZES = [0.006, 0.012, 0.024];
 const MAX_BASE_PIXELS = 4_500_000; // whole-page PDF bitmap; sharper detail is rendered for the visible area
-const HOLD_MS = 100; // hold the pencil still this long at the start, then move → straight line
+const HOLD_MS = 300; // hold the pencil still this long at the start, then move → straight line
 const END_HOLD_MS = 500; // pause this long at the end of a nearly straight stroke → it snaps straight
 const HOLD_SLOP = 4; // css px of jitter allowed while holding
 
@@ -73,7 +76,6 @@ const statusPos = $<HTMLSpanElement>('status-pos');
 const statusRate = $<HTMLSpanElement>('status-rate');
 const statusSave = $<HTMLSpanElement>('status-save');
 const fileInput = $<HTMLInputElement>('file-input');
-const pasteChip = $<HTMLButtonElement>('paste-chip');
 
 // ---------- document state ----------
 interface PageView {
@@ -87,15 +89,17 @@ interface PageView {
   detailKey: string;
   detailTask?: RenderTask;
   svg: SVGSVGElement;
+  imgG: SVGGElement;
   hlG: SVGGElement;
   penG: SVGGElement;
   uiG: SVGGElement;
-  els: Map<string, SVGPathElement>;
+  els: Map<string, SVGElement>;
   built: boolean;
   visible: boolean;
   renderedAt: string;
   task?: RenderTask;
   strokes: Stroke[];
+  images: ImageItem[];
 }
 
 let loadingTask: ReturnType<typeof pdfjs.getDocument> | null = null;
@@ -107,9 +111,14 @@ let zoom = 1;
 const pageCache = new Map<number, Promise<PDFPageProxy>>();
 
 /** Undo works on whole-page snapshots: simple and right for every kind of edit. */
-interface Op {
-  changes: { page: number; before: Stroke[]; after: Stroke[] }[];
+interface Snap {
+  strokes: Stroke[];
+  images: ImageItem[];
 }
+interface Op {
+  changes: { page: number; before: Snap; after: Snap }[];
+}
+const snap = (pv: PageView): Snap => ({ strokes: pv.strokes.slice(), images: pv.images.slice() });
 let undoStack: Op[] = [];
 let redoStack: Op[] = [];
 
@@ -172,16 +181,38 @@ function addInk(pv: PageView, s: Stroke) {
   (s.tool === 'highlighter' ? pv.hlG : pv.penG).append(p);
 }
 
-function removeInk(pv: PageView, s: Stroke) {
+function removeInk(pv: PageView, s: { id: string }) {
   pv.els.get(s.id)?.remove();
   pv.els.delete(s.id);
 }
 
+function imageEl(pv: PageView, im: ImageItem): SVGImageElement {
+  const el = svgEl('image', {
+    x: String(im.x * UNITS),
+    y: String(im.y * pv.H),
+    width: String(im.w * UNITS),
+    height: String(im.h * pv.H),
+    preserveAspectRatio: 'none',
+  });
+  el.dataset.id = im.id;
+  imageURL(im.blob).then((u) => u && el.setAttribute('href', u));
+  return el;
+}
+
+function addImage(pv: PageView, im: ImageItem) {
+  if (!pv.built) return;
+  const el = imageEl(pv, im);
+  pv.els.set(im.id, el);
+  pv.imgG.append(el);
+}
+
 function buildInk(pv: PageView) {
+  pv.imgG.replaceChildren();
   pv.hlG.replaceChildren();
   pv.penG.replaceChildren();
   pv.els.clear();
   pv.built = true;
+  for (const im of pv.images) addImage(pv, im);
   for (const s of pv.strokes) addInk(pv, s);
 }
 
@@ -192,6 +223,7 @@ function releasePage(pv: PageView) {
   pv.pdfCanvas.width = pv.pdfCanvas.height = 0;
   pv.renderedAt = '';
   dropDetail(pv);
+  pv.imgG.replaceChildren();
   pv.hlG.replaceChildren();
   pv.penG.replaceChildren();
   pv.els.clear();
@@ -345,7 +377,13 @@ async function openPdf(data: ArrayBuffer, name: string) {
   $('doc-name').textContent = name;
   document.title = `${name} · Dumbo Notes`;
 
-  const saved = await kvGet<{ pages: Record<number, Stroke[]> }>(docKey);
+  // v1 saved a bare stroke list per page; v2 saves { s: strokes, i: images }.
+  const saved = await kvGet<{ pages: Record<number, Stroke[] | { s: Stroke[]; i: ImageItem[] }> }>(docKey);
+  const savedPage = (i: number) => {
+    const p = saved?.pages?.[i];
+    if (!p) return { s: [], i: [] };
+    return Array.isArray(p) ? { s: p, i: [] } : { s: p.s ?? [], i: p.i ?? [] };
+  };
   const sizes = await Promise.all(
     Array.from({ length: pdfDoc.numPages }, async (_, i) => {
       const vp = (await getPage(i)).getViewport({ scale: 1 });
@@ -360,18 +398,20 @@ async function openPdf(data: ArrayBuffer, name: string) {
     const pdfCanvas = document.createElement('canvas');
     pdfCanvas.className = 'pdf-layer';
     const svg = svgEl('svg', { class: 'ink-layer', viewBox: `0 0 ${UNITS} ${H}`, preserveAspectRatio: 'none' });
+    const imgG = svgEl('g');
     const hlG = svgEl('g', { opacity: String(HIGHLIGHT_ALPHA) });
     const penG = svgEl('g');
     const uiG = svgEl('g');
-    svg.append(hlG, penG, uiG);
+    svg.append(imgG, hlG, penG, uiG);
     const label = document.createElement('span');
     label.className = 'page-no';
     label.textContent = String(index + 1);
     el.append(pdfCanvas, svg, label);
     pagesEl.append(el);
+    const sp = savedPage(index);
     return {
-      index, wPt, hPt, H, el, pdfCanvas, detail: null, detailKey: '', svg, hlG, penG, uiG,
-      els: new Map(), built: false, visible: false, renderedAt: '', strokes: saved?.pages?.[index] ?? [],
+      index, wPt, hPt, H, el, pdfCanvas, detail: null, detailKey: '', svg, imgG, hlG, penG, uiG,
+      els: new Map(), built: false, visible: false, renderedAt: '', strokes: sp.s, images: sp.i,
     };
   });
   layoutPages();
@@ -388,9 +428,9 @@ async function saveNow(): Promise<void> {
   if (saving) return saving;
   if (!dirty || !docKey) return;
   dirty = false;
-  const data: Record<number, Stroke[]> = {};
-  for (const pv of pages) if (pv.strokes.length) data[pv.index] = pv.strokes;
-  saving = kvSet(docKey, { name: docName, updated: Date.now(), pages: data })
+  const data: Record<number, { s: Stroke[]; i: ImageItem[] }> = {};
+  for (const pv of pages) if (pv.strokes.length || pv.images.length) data[pv.index] = { s: pv.strokes, i: pv.images };
+  saving = kvSet(docKey, { v: 2, name: docName, updated: Date.now(), pages: data })
     .then(() => {
       statusSave.textContent = '이 기기에 저장됨';
     })
@@ -416,7 +456,8 @@ window.addEventListener('pagehide', () => saveNow());
 
 // ---------- undo / redo ----------
 function commit(changes: Op['changes']) {
-  const real = changes.filter((c) => c.before.length !== c.after.length || c.before.some((s, i) => s !== c.after[i]));
+  const same = <T>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const real = changes.filter((c) => !same(c.before.strokes, c.after.strokes) || !same(c.before.images, c.after.images));
   if (!real.length) return;
   undoStack.push({ changes: real });
   if (undoStack.length > 200) undoStack.shift();
@@ -428,7 +469,9 @@ function commit(changes: Op['changes']) {
 function applySnapshot(op: Op, reverse: boolean) {
   for (const c of op.changes) {
     const pv = pages[c.page];
-    pv.strokes = (reverse ? c.before : c.after).slice();
+    const s = reverse ? c.before : c.after;
+    pv.strokes = s.strokes.slice();
+    pv.images = s.images.slice();
     if (pv.built) buildInk(pv);
   }
   scheduleSave();
@@ -502,7 +545,7 @@ interface EraseGesture {
   pointerId: number;
   pv: PageView;
   rect: DOMRect;
-  before: Stroke[];
+  before: Snap;
   last: number[];
   cursor: SVGCircleElement;
 }
@@ -623,10 +666,10 @@ function endInk(g: InkGesture, e: PointerEvent) {
   if (e.type === 'pointercancel' && g.stroke.points.length < 3) return;
   const s = g.stroke;
   if (g.line) s.points = s.points.map((p) => [r5(p[0]), r5(p[1]), p[2]]);
-  const before = g.pv.strokes.slice();
+  const before = snap(g.pv);
   g.pv.strokes.push(s);
   addInk(g.pv, s);
-  commit([{ page: g.pv.index, before, after: g.pv.strokes.slice() }]);
+  commit([{ page: g.pv.index, before, after: snap(g.pv) }]);
   const [bx, by, bw, bh] = strokeBounds(s);
   statusPos.textContent =
     `${g.pv.index + 1}쪽 · x ${Math.round(bx * 100)}% y ${Math.round(by * 100)}% · ` +
@@ -638,7 +681,7 @@ function startErase(e: PointerEvent, pv: PageView) {
   const r = ERASER_SIZES[settings.eraserSize];
   const cursor = svgEl('circle', { r: String(r * UNITS), class: 'eraser-cursor' });
   pv.uiG.append(cursor);
-  const g: EraseGesture = { kind: 'erase', pointerId: e.pointerId, pv, rect, before: pv.strokes.slice(), last: norm(e, rect), cursor };
+  const g: EraseGesture = { kind: 'erase', pointerId: e.pointerId, pv, rect, before: snap(pv), last: norm(e, rect), cursor };
   active = g;
   eraseAt(g, g.last);
 }
@@ -686,7 +729,7 @@ function moveErase(g: EraseGesture, e: PointerEvent) {
 
 function endErase(g: EraseGesture) {
   g.cursor.remove();
-  commit([{ page: g.pv.index, before: g.before, after: g.pv.strokes.slice() }]);
+  commit([{ page: g.pv.index, before: g.before, after: snap(g.pv) }]);
 }
 
 // ---------- lasso selection ----------
@@ -696,9 +739,22 @@ interface Selection {
   box: HTMLDivElement;
 }
 let selection: Selection | null = null;
-let clipboard: { strokes: Stroke[]; page: number } | null = null;
+
+/** What "복사" remembers: strokes and/or images, positioned on the page they came from. */
+interface Clip {
+  strokes: Stroke[];
+  images: ImageItem[];
+  aspect: number; // height / width of the source page
+}
+let clipboard: Clip | null = null;
+/** Remember the clipboard on this device so it survives closing the app. */
+function setClipboard(c: Clip) {
+  clipboard = c;
+  kvSet('clipboard', c).catch(() => {});
+}
 
 const selectedStrokes = () => (selection ? selection.pv.strokes.filter((s) => selection!.ids.has(s.id)) : []);
+const selectedImages = () => (selection ? selection.pv.images.filter((im) => selection!.ids.has(im.id)) : []);
 
 function startLasso(e: PointerEvent, pv: PageView) {
   clearSelection();
@@ -715,8 +771,16 @@ function moveLasso(g: LassoGesture, e: PointerEvent) {
 
 function endLasso(g: LassoGesture) {
   g.path.remove();
-  if (g.poly.length < 3) return;
-  const ids = new Set(g.pv.strokes.filter((s) => strokeInLasso(s, g.poly)).map((s) => s.id));
+  const xs = g.poly.map((p) => p[0]);
+  const ys = g.poly.map((p) => p[1]);
+  if (Math.max(...xs) - Math.min(...xs) < 0.01 && Math.max(...ys) - Math.min(...ys) < 0.01) {
+    tapAt(g.pv, g.poly[0]); // a tap with the lasso: offer to paste here
+    return;
+  }
+  const ids = new Set([
+    ...g.pv.strokes.filter((s) => strokeInLasso(s, g.poly)).map((s) => s.id),
+    ...g.pv.images.filter((im) => imageInLasso(im, g.poly)).map((im) => im.id),
+  ]);
   if (ids.size) showSelection(g.pv, ids);
   else statusPos.textContent = '선택된 필기가 없어요';
 }
@@ -724,8 +788,9 @@ function endLasso(g: LassoGesture) {
 function showSelection(pv: PageView, ids: Set<string>) {
   clearSelection();
   const strokes = pv.strokes.filter((s) => ids.has(s.id));
-  if (!strokes.length) return;
-  const [x, y, w, h] = inkBounds(strokes, pv.hPt / pv.wPt);
+  const images = pv.images.filter((im) => ids.has(im.id));
+  if (!strokes.length && !images.length) return;
+  const [x, y, w, h] = inkBounds(strokes, pv.hPt / pv.wPt, images);
   const pad = 0.006;
   const box = document.createElement('div');
   box.className = 'sel-box';
@@ -754,13 +819,15 @@ function showSelection(pv: PageView, ids: Set<string>) {
     deleteSelection();
   });
   btn('삭제', icons.trash, () => deleteSelection());
-  btn('색', `<i class="dot" style="--c:${strokes[0].color}"></i>`, (b) =>
-    openPalette(b, strokes.every((s) => s.tool === 'highlighter') ? HL_PRESETS : PEN_PRESETS, strokes[0].color, recolorSelection, '선택한 필기 색'),
-  );
+  if (strokes.length) {
+    btn('색', `<i class="dot" style="--c:${strokes[0].color}"></i>`, (b) =>
+      openPalette(b, strokes.every((s) => s.tool === 'highlighter') ? HL_PRESETS : PEN_PRESETS, strokes[0].color, recolorSelection, '선택한 필기 색'),
+    );
+  }
   box.append(handle, menu);
   pv.el.append(box);
   selection = { pv, ids, box };
-  statusPos.textContent = `${strokes.length}개 선택됨 · 끌어서 이동, 모서리로 크기 조절`;
+  statusPos.textContent = `${strokes.length + images.length}개 선택됨 · 끌어서 이동, 모서리로 크기 조절`;
 }
 
 function clearSelection() {
@@ -773,34 +840,35 @@ function clearSelection() {
 
 function copySelection() {
   if (!selection) return;
-  clipboard = { strokes: selectedStrokes(), page: selection.pv.index };
-  statusPos.textContent = `${clipboard.strokes.length}개 복사됨 · 올가미 도구에서 '붙여넣기'`;
-  updatePasteChip();
+  const pv = selection.pv;
+  setClipboard({ strokes: selectedStrokes(), images: selectedImages(), aspect: pv.hPt / pv.wPt });
+  statusPos.textContent = '복사했어요 · 붙여넣을 곳을 손가락으로 톡 치세요';
 }
 
 function deleteSelection() {
   if (!selection) return;
   const pv = selection.pv;
-  const before = pv.strokes.slice();
+  const before = snap(pv);
   const ids = selection.ids;
   clearSelection();
   pv.strokes = pv.strokes.filter((s) => !ids.has(s.id));
+  pv.images = pv.images.filter((im) => !ids.has(im.id));
   buildInk(pv);
-  commit([{ page: pv.index, before, after: pv.strokes.slice() }]);
+  commit([{ page: pv.index, before, after: snap(pv) }]);
 }
 
 function recolorSelection(color: string) {
   if (!selection) return;
   const pv = selection.pv;
   const ids = selection.ids;
-  const before = pv.strokes.slice();
+  const before = snap(pv);
   pv.strokes = pv.strokes.map((s) => (ids.has(s.id) ? { ...s, color } : s));
   buildInk(pv);
-  commit([{ page: pv.index, before, after: pv.strokes.slice() }]);
+  commit([{ page: pv.index, before, after: snap(pv) }]);
   showSelection(pv, ids);
 }
 
-/** Page whose area is nearest the middle of the screen (paste target). */
+/** Page whose area is nearest the middle of the screen (keyboard paste target). */
 function centerPage(): PageView | undefined {
   const sr = scroller.getBoundingClientRect();
   const cy = sr.top + sr.height / 2;
@@ -818,21 +886,76 @@ function centerPage(): PageView | undefined {
   return best;
 }
 
-function paste() {
-  const pv = centerPage();
-  if (!clipboard || !pv) return;
-  const off = pv.index === clipboard.page ? 0.02 : 0;
-  const copies = clipboard.strokes.map((s) => mapStroke(s, (x, y) => [x + off, y + off * (pv.wPt / pv.hPt)], 1, false));
-  const before = pv.strokes.slice();
-  pv.strokes.push(...copies);
-  if (!pv.built) buildInk(pv);
-  else copies.forEach((s) => addInk(pv, s));
-  commit([{ page: pv.index, before, after: pv.strokes.slice() }]);
-  showSelection(pv, new Set(copies.map((s) => s.id)));
+/** Paste the clipboard centred on (tx, ty) of a page, keeping its shape on any page size. */
+function pasteAt(pv: PageView, tx: number, ty: number) {
+  if (!clipboard) return;
+  const a0 = clipboard.aspect;
+  const a1 = pv.hPt / pv.wPt;
+  const [bx, by, bw, bh] = inkBounds(clipboard.strokes, a0, clipboard.images);
+  // Work in page widths (y × aspect) so nothing gets stretched.
+  const dX = tx - (bx + bw / 2);
+  const dY = ty * a1 - (by + bh / 2) * a0;
+  const mx = (x: number) => x + dX;
+  const my = (y: number) => (y * a0 + dY) / a1;
+  const strokes = clipboard.strokes.map((s) => mapStroke(s, (x, y) => [mx(x), my(y)], 1, false));
+  const images = clipboard.images.map((im) => ({ ...im, id: newId(), x: mx(im.x), y: my(im.y), h: (im.h * a0) / a1, t: Date.now() }));
+  const before = snap(pv);
+  pv.strokes.push(...strokes);
+  pv.images.push(...images);
+  if (pv.built) {
+    images.forEach((im) => addImage(pv, im));
+    strokes.forEach((s) => addInk(pv, s));
+  }
+  commit([{ page: pv.index, before, after: snap(pv) }]);
+  showSelection(pv, new Set([...strokes.map((s) => s.id), ...images.map((im) => im.id)]));
 }
 
-function updatePasteChip() {
-  pasteChip.hidden = !(clipboard && settings.tool === 'lasso');
+function pasteCenter() {
+  const pv = centerPage();
+  if (!pv) return;
+  const r = pv.el.getBoundingClientRect();
+  const sr = scroller.getBoundingClientRect();
+  pasteAt(pv, clamp01((sr.left + sr.width / 2 - r.left) / r.width), clamp01((sr.top + sr.height / 2 - r.top) / r.height));
+}
+
+// ---------- tap to paste ----------
+let pasteMenu: HTMLDivElement | null = null;
+
+function hidePasteMenu() {
+  pasteMenu?.remove();
+  pasteMenu = null;
+}
+
+function showPasteMenu(pv: PageView, nx: number, ny: number, clientX: number, clientY: number) {
+  hidePasteMenu();
+  if (!clipboard) return;
+  const m = document.createElement('div');
+  m.className = 'paste-menu';
+  const b = document.createElement('button');
+  b.innerHTML = `${icons.paste}<span>붙여넣기</span>`;
+  b.onclick = (ev) => {
+    ev.stopPropagation();
+    hidePasteMenu();
+    pasteAt(pv, nx, ny);
+  };
+  m.append(b);
+  document.body.append(m);
+  const left = Math.min(Math.max(8, clientX - m.offsetWidth / 2), window.innerWidth - m.offsetWidth - 8);
+  let top = clientY - m.offsetHeight - 16; // above the finger so it isn't hidden
+  if (top < 8) top = clientY + 16;
+  m.style.left = `${left}px`;
+  m.style.top = `${top}px`;
+  pasteMenu = m;
+}
+
+/** A tap on a page (finger, or pencil with the lasso): offer the paste menu right there. */
+function tapAt(pv: PageView, [nx, ny]: number[]) {
+  if (!clipboard) {
+    clearSelection();
+    return;
+  }
+  const r = pv.el.getBoundingClientRect();
+  showPasteMenu(pv, nx, ny, r.left + nx * r.width, r.top + ny * r.height);
 }
 
 // ---------- rectangle capture: area of PDF + ink → image ----------
@@ -874,6 +997,10 @@ function moveRect(g: RectGesture, e: PointerEvent) {
 function endRect(g: RectGesture) {
   g.el.remove();
   const r = rectOf(g);
+  if (r[2] < 0.01 && r[3] < 0.01) {
+    tapAt(g.pv, g.start);
+    return;
+  }
   if (r[2] < 0.01 || r[3] < 0.01) return;
   showCapture(g.pv, r);
 }
@@ -891,6 +1018,13 @@ async function renderRegion(pv: PageView, [x, y, w, h]: number[]): Promise<Blob>
   canvas.height = Hpx;
   await page.render({ canvas, viewport: page.getViewport({ scale }), transform: [1, 0, 0, 1, -ox, -oy], background: '#ffffff' }).promise;
   const ctx = canvas.getContext('2d')!;
+  for (const im of pv.images) {
+    const b = await imageBlob(im.blob);
+    if (!b) continue;
+    const bmp = await createImageBitmap(b);
+    ctx.drawImage(bmp, im.x * pv.wPt * scale - ox, im.y * pv.hPt * scale - oy, im.w * pv.wPt * scale, im.h * pv.hPt * scale);
+    bmp.close();
+  }
   const f = (pv.wPt * scale) / UNITS; // px per ink unit
   const paint = (c: CanvasRenderingContext2D, tool: (s: Stroke) => boolean) => {
     c.setTransform(f, 0, 0, f, -ox, -oy);
@@ -940,14 +1074,22 @@ function showCapture(pv: PageView, [x, y, w, h]: number[]) {
     };
     menu.append(b);
   };
-  btn('이미지 복사', icons.copy, async () => {
+  btn('복사', icons.copy, async () => {
+    // System clipboard first, while the tap still counts as the user's gesture (other apps).
+    let system = false;
     try {
-      // Pass the promise straight to the clipboard so Safari keeps the tap as the user gesture.
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': cap.blob })]);
-      statusPos.textContent = '영역을 이미지로 복사했어요 · 다른 앱에 붙여넣기 하세요';
+      system = true;
+    } catch {
+      /* not allowed here: the in-app clipboard below still works */
+    }
+    try {
+      const key = await putImage(await cap.blob);
+      setClipboard({ strokes: [], images: [{ id: newId(), blob: key, x, y, w, h, t: Date.now() }], aspect: pv.hPt / pv.wPt });
+      statusPos.textContent = '복사했어요 · 붙여넣을 곳을 손가락으로 톡 치세요' + (system ? ' (다른 앱에도 붙여넣기 가능)' : '');
       clearCapture();
     } catch (err) {
-      statusPos.textContent = '복사가 안 돼서 공유·저장을 써 주세요 (' + (err as Error).message + ')';
+      statusPos.textContent = '복사 실패: ' + (err as Error).message;
     }
   });
   btn('공유·저장', icons.export, async () => {
@@ -975,7 +1117,7 @@ function showCapture(pv: PageView, [x, y, w, h]: number[]) {
   box.append(menu);
   pv.el.append(box);
   captureBox = cap;
-  statusPos.textContent = `${pv.index + 1}쪽 영역 선택 · 이미지 복사 또는 공유·저장`;
+  statusPos.textContent = `${pv.index + 1}쪽 영역 선택 · 복사하면 문서 안이나 다른 앱에 붙여넣을 수 있어요`;
 }
 
 function clearCapture() {
@@ -988,18 +1130,23 @@ function startDrag(e: PointerEvent, mode: 'move' | 'scale') {
   const pv = selection.pv;
   const pr = pv.el.getBoundingClientRect();
   const br = selection.box.getBoundingClientRect();
-  // Float a copy of the selected ink above everything so it can travel to another page.
+  // Float a copy of the selection above everything so it can travel to another page.
   const overlay = svgEl('svg', { class: 'drag-overlay', viewBox: `0 0 ${UNITS} ${pv.H}`, preserveAspectRatio: 'none' });
   Object.assign(overlay.style, { left: `${pr.left}px`, top: `${pr.top}px`, width: `${pr.width}px`, height: `${pr.height}px` });
   overlay.style.transformOrigin = `${br.left - pr.left}px ${br.top - pr.top}px`;
+  const img = svgEl('g');
   const hl = svgEl('g', { opacity: String(HIGHLIGHT_ALPHA) });
   const pen = svgEl('g');
-  overlay.append(hl, pen);
+  overlay.append(img, hl, pen);
+  for (const im of selectedImages()) {
+    img.append(imageEl(pv, im));
+    pv.els.get(im.id)?.style.setProperty('visibility', 'hidden');
+  }
   for (const s of selectedStrokes()) {
     (s.tool === 'highlighter' ? hl : pen).append(pathFor(pv, s));
     pv.els.get(s.id)?.style.setProperty('visibility', 'hidden');
   }
-  // Dashed outline travels with the ink.
+  // Dashed outline travels with the selection.
   const outline = svgEl('rect', {
     class: 'drag-outline',
     x: String(((br.left - pr.left) / pr.width) * UNITS),
@@ -1034,6 +1181,7 @@ function endDrag(g: DragGesture) {
   const src = selection.pv;
   const ids = selection.ids;
   const strokes = selectedStrokes();
+  const images = selectedImages();
   const sr = src.el.getBoundingClientRect();
   const br = selection.box.getBoundingClientRect();
   // Where does the middle of the moved selection land?
@@ -1045,30 +1193,30 @@ function endDrag(g: DragGesture) {
     return cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
   }) ?? src;
   const dr = dst.el.getBoundingClientRect();
-  const moved = strokes.map((s) =>
-    mapStroke(s, (x, y) => {
-      const vx = g.originX + (sr.left + x * sr.width - g.originX) * g.k + g.dx;
-      const vy = g.originY + (sr.top + y * sr.height - g.originY) * g.k + g.dy;
-      return [(vx - dr.left) / dr.width, (vy - dr.top) / dr.height];
-    }, g.k),
-  );
+  const mapXY = (x: number, y: number): [number, number] => {
+    const vx = g.originX + (sr.left + x * sr.width - g.originX) * g.k + g.dx;
+    const vy = g.originY + (sr.top + y * sr.height - g.originY) * g.k + g.dy;
+    return [(vx - dr.left) / dr.width, (vy - dr.top) / dr.height];
+  };
+  const moved = strokes.map((s) => mapStroke(s, mapXY, g.k));
+  const movedImages = images.map((im) => {
+    const [x, y] = mapXY(im.x, im.y);
+    return { ...im, x, y, w: (im.w * g.k * sr.width) / dr.width, h: (im.h * g.k * sr.height) / dr.height };
+  });
   const changes: Op['changes'] = [];
-  const srcBefore = src.strokes.slice();
-  const dstBefore = dst.strokes.slice();
+  const srcBefore = snap(src);
+  const dstBefore = snap(dst);
   clearSelection();
   if (g.dx === 0 && g.dy === 0 && g.k === 1) {
     showSelection(src, ids);
     return;
   }
   src.strokes = src.strokes.filter((s) => !ids.has(s.id));
-  if (dst === src) {
-    src.strokes.push(...moved);
-  } else {
-    dst.strokes = dst.strokes.concat(moved);
-    changes.push({ page: dst.index, before: dstBefore, after: dst.strokes.slice() });
-    if (!dst.built) buildInk(dst);
-  }
-  changes.unshift({ page: src.index, before: srcBefore, after: src.strokes.slice() });
+  src.images = src.images.filter((im) => !ids.has(im.id));
+  dst.strokes = dst.strokes.concat(moved);
+  dst.images = dst.images.concat(movedImages);
+  changes.push({ page: src.index, before: srcBefore, after: snap(src) });
+  if (dst !== src) changes.push({ page: dst.index, before: dstBefore, after: snap(dst) });
   buildInk(src);
   if (dst !== src) buildInk(dst);
   commit(changes);
@@ -1083,7 +1231,11 @@ function capture(id: number) {
     /* pointer already gone */
   }
 }
+// A quick finger tap (no scroll) on a page opens the paste menu there.
+let tap: { id: number; x: number; y: number; t: number } | null = null;
+
 function onPointerDown(e: PointerEvent) {
+  hidePasteMenu();
   if (active) return;
   const target = e.target as Element;
   if (target.closest('.sel-menu')) return; // menu buttons handle their own taps
@@ -1094,6 +1246,10 @@ function onPointerDown(e: PointerEvent) {
     e.preventDefault();
     capture(e.pointerId);
     startDrag(e, onHandle ? 'scale' : 'move');
+    return;
+  }
+  if (e.pointerType === 'touch' && !canDraw(e)) {
+    tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
     return;
   }
   if (!canDraw(e)) return;
@@ -1128,6 +1284,14 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
+  if (tap && e.pointerId === tap.id) {
+    const t = tap;
+    tap = null;
+    const quick = e.type === 'pointerup' && performance.now() - t.t < 400 && Math.hypot(e.clientX - t.x, e.clientY - t.y) < 10;
+    const pv = quick ? pageAt(document.elementFromPoint(e.clientX, e.clientY)) : undefined;
+    if (pv) tapAt(pv, norm(e, pv.el.getBoundingClientRect()));
+    return;
+  }
   if (!active || e.pointerId !== active.pointerId) return;
   const g = active;
   active = null;
@@ -1151,7 +1315,13 @@ const blockTouch = (e: TouchEvent) => {
 };
 scroller.addEventListener('touchstart', blockTouch, { passive: false });
 scroller.addEventListener('touchmove', blockTouch, { passive: false });
-document.addEventListener('contextmenu', (e) => e.preventDefault());
+// Laptop: right-click on a page offers the paste menu too.
+document.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const pv = pageAt(e.target);
+  if (pv) tapAt(pv, norm(e, pv.el.getBoundingClientRect()));
+});
+scroller.addEventListener('scroll', hidePasteMenu, { passive: true });
 
 // ---------- zoom ----------
 const clampZoom = (z: number) => Math.min(4, Math.max(0.5, z));
@@ -1315,7 +1485,6 @@ function renderToolbar() {
     hint.textContent = settings.lassoMode === 'rect' ? '드래그해서 영역을 이미지로' : '필기를 둘러서 선택';
     ctx.append(seg, hint);
   }
-  updatePasteChip();
 }
 
 function sep() {
@@ -1330,6 +1499,7 @@ $('tools').addEventListener('click', (e) => {
   settings.tool = b.dataset.tool as Tool;
   if (settings.tool !== 'lasso') clearSelection();
   clearCapture();
+  hidePasteMenu();
   closePalette();
   saveSettings();
   renderToolbar();
@@ -1340,8 +1510,6 @@ $('btn-zoom-in').innerHTML = icons.zoomIn;
 $('btn-zoom-out').innerHTML = icons.zoomOut;
 $('btn-finger').innerHTML = icons.finger;
 $('btn-export').innerHTML = icons.export;
-pasteChip.innerHTML = `${icons.paste}<span>붙여넣기</span>`;
-pasteChip.onclick = paste;
 $('btn-undo').onclick = undo;
 $('btn-redo').onclick = redo;
 $('btn-zoom-in').onclick = () => zoomCenter(zoom * 1.25);
@@ -1381,11 +1549,12 @@ $('btn-export').onclick = () => {
     document: docName,
     coordinateSystem: 'x, y normalized to page width/height (0..1), origin top-left',
     pages: pages
-      .filter((p) => p.strokes.length)
+      .filter((p) => p.strokes.length || p.images.length)
       .map((p) => ({
         page: p.index + 1,
         sizePt: [p.wPt, p.hPt],
         strokes: p.strokes.map((s) => ({ id: s.id, tool: s.tool, color: s.color, bbox: strokeBounds(s), points: s.points })),
+        images: p.images.map((im) => ({ id: im.id, bbox: [im.x, im.y, im.w, im.h] })),
       })),
   };
   const url = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
@@ -1412,7 +1581,7 @@ window.addEventListener('keydown', (e) => {
     copySelection();
     deleteSelection();
   } else if (mod && key === 'v' && clipboard) {
-    paste();
+    pasteCenter();
   } else if ((key === 'delete' || key === 'backspace') && selection) {
     deleteSelection();
   } else if (key === 'escape') {
@@ -1436,6 +1605,9 @@ async function boot() {
   renderToolbar();
   updateUndoButtons();
   requestPersistence();
+  kvGet<Clip>('clipboard').then((c) => {
+    if (c && !clipboard) clipboard = c;
+  });
   const empty = $('empty');
   empty.hidden = false;
   try {

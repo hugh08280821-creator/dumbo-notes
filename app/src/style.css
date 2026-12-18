@@ -280,24 +280,30 @@ button:disabled { opacity: 0.3; cursor: default; }
   stroke-dasharray: 5 4;
   vector-effect: non-scaling-stroke;
 }
-.paste-chip {
+.paste-menu {
   position: fixed;
-  left: 50%;
-  bottom: calc(env(safe-area-inset-bottom) + 44px);
-  transform: translateX(-50%);
-  z-index: 20;
+  z-index: 60;
+  padding: 4px;
+  background: #1f1f22;
+  border-radius: 12px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  animation: pop-in 0.12s ease-out;
+}
+.paste-menu button {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 42px;
-  padding: 0 18px;
-  border-radius: 21px;
-  background: #1f1f22;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 9px;
   color: #fff;
   font-weight: 600;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  white-space: nowrap;
 }
-.paste-chip[hidden] { display: none; }
+.paste-menu button:active { background: rgba(255, 255, 255, 0.14); }
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.96); }
+}
 
 /* ---------- colour palette ---------- */
 .palette {
