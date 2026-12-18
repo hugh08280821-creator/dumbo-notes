@@ -746,11 +746,20 @@ interface Clip {
   images: ImageItem[];
   aspect: number; // height / width of the source page
 }
-let clipboard: Clip | null = null;
-/** Remember the clipboard on this device so it survives closing the app. */
+/**
+ * The copy is a short-lived scratch: it can be pasted for CLIP_TTL after the last copy or
+ * paste, then it is forgotten so ordinary taps while studying don't keep offering "붙여넣기".
+ */
+const CLIP_TTL = 60_000;
+let clip: Clip | null = null;
+let clipAt = 0;
 function setClipboard(c: Clip) {
-  clipboard = c;
-  kvSet('clipboard', c).catch(() => {});
+  clip = c;
+  clipAt = Date.now();
+}
+function liveClip(): Clip | null {
+  if (clip && Date.now() - clipAt > CLIP_TTL) clip = null;
+  return clip;
 }
 
 const selectedStrokes = () => (selection ? selection.pv.strokes.filter((s) => selection!.ids.has(s.id)) : []);
@@ -842,7 +851,7 @@ function copySelection() {
   if (!selection) return;
   const pv = selection.pv;
   setClipboard({ strokes: selectedStrokes(), images: selectedImages(), aspect: pv.hPt / pv.wPt });
-  statusPos.textContent = '복사했어요 · 붙여넣을 곳을 손가락으로 톡 치세요';
+  statusPos.textContent = '복사했어요 · 1분 안에 붙여넣을 곳을 손가락으로 톡 치세요';
 }
 
 function deleteSelection() {
@@ -888,7 +897,9 @@ function centerPage(): PageView | undefined {
 
 /** Paste the clipboard centred on (tx, ty) of a page, keeping its shape on any page size. */
 function pasteAt(pv: PageView, tx: number, ty: number) {
+  const clipboard = liveClip();
   if (!clipboard) return;
+  clipAt = Date.now(); // pasting keeps it alive for another round
   const a0 = clipboard.aspect;
   const a1 = pv.hPt / pv.wPt;
   const [bx, by, bw, bh] = inkBounds(clipboard.strokes, a0, clipboard.images);
@@ -928,7 +939,7 @@ function hidePasteMenu() {
 
 function showPasteMenu(pv: PageView, nx: number, ny: number, clientX: number, clientY: number) {
   hidePasteMenu();
-  if (!clipboard) return;
+  if (!liveClip()) return;
   const m = document.createElement('div');
   m.className = 'paste-menu';
   const b = document.createElement('button');
@@ -950,7 +961,7 @@ function showPasteMenu(pv: PageView, nx: number, ny: number, clientX: number, cl
 
 /** A tap on a page (finger, or pencil with the lasso): offer the paste menu right there. */
 function tapAt(pv: PageView, [nx, ny]: number[]) {
-  if (!clipboard) {
+  if (!liveClip()) {
     clearSelection();
     return;
   }
@@ -1086,7 +1097,7 @@ function showCapture(pv: PageView, [x, y, w, h]: number[]) {
     try {
       const key = await putImage(await cap.blob);
       setClipboard({ strokes: [], images: [{ id: newId(), blob: key, x, y, w, h, t: Date.now() }], aspect: pv.hPt / pv.wPt });
-      statusPos.textContent = '복사했어요 · 붙여넣을 곳을 손가락으로 톡 치세요' + (system ? ' (다른 앱에도 붙여넣기 가능)' : '');
+      statusPos.textContent = '복사했어요 · 1분 안에 붙여넣을 곳을 손가락으로 톡 치세요' + (system ? ' (다른 앱에도 붙여넣기 가능)' : '');
       clearCapture();
     } catch (err) {
       statusPos.textContent = '복사 실패: ' + (err as Error).message;
@@ -1589,7 +1600,7 @@ window.addEventListener('keydown', (e) => {
   } else if (mod && key === 'x' && selection) {
     copySelection();
     deleteSelection();
-  } else if (mod && key === 'v' && clipboard) {
+  } else if (mod && key === 'v' && liveClip()) {
     pasteCenter();
   } else if ((key === 'delete' || key === 'backspace') && selection) {
     deleteSelection();
@@ -1614,9 +1625,7 @@ async function boot() {
   renderToolbar();
   updateUndoButtons();
   requestPersistence();
-  kvGet<Clip>('clipboard').then((c) => {
-    if (c && !clipboard) clipboard = c;
-  });
+  kvSet('clipboard', null).catch(() => {}); // the copy no longer outlives the app (older versions kept it)
   const empty = $('empty');
   empty.hidden = false;
   try {
