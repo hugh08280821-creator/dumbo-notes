@@ -1,23 +1,31 @@
-# 진행 상황 (2026-12-17 중단)
+# 진행 상황
 
-## 현재 단계: M0 펜 감 테스트 — 코드 작성 중, 아직 실행·배포 안 함
+## 현재 단계: M0 펜 감 테스트 — 배포 완료, 아이패드 테스트 대기 (2026-12-18)
 
-### 완료
-- SPEC.md 설계서 (질문 7라운드 답변 반영)
-- app/ : Vite + TypeScript 프로젝트, pdfjs-dist(legacy 빌드) + perfect-freehand 설치
-- app/src/main.ts : PDF 렌더(보이는 페이지만), 펜슬 필기(필압, coalesced/predicted 이벤트),
-  형광펜, 획 지우개, 실행취소/다시실행, 핀치·Ctrl+휠 줌, 손가락 필기 토글,
-  IndexedDB 자동 저장, 정규화 좌표 상태표시, JSON 내보내기
-- app/src/ink.ts, store.ts, icons.ts, style.css, index.html, manifest.webmanifest
+- 주소: https://hugh08280821-creator.github.io/dumbo-notes/
+- 저장소: https://github.com/hugh08280821-creator/dumbo-notes (공개, 코드만)
+- 배포: `app` 폴더에서 `npm run deploy` → 빌드 후 gh-pages 브랜치로 push
+  (gh 로그인에 workflow 권한이 없어서 Actions 대신 이 방식 사용)
+- 커밋 이메일: 이 저장소만 GitHub noreply 주소 사용 (개인 메일 비공개)
 
-### 다음에 할 일
-1. app/public/sample.pdf 만들기 (Edge headless로 한국어 샘플 강의 3쪽 인쇄)
-2. 아이콘 PNG (icon-180/192/512) 만들기
-3. `npm run dev` 로 노트북 브라우저에서 확인, 오류 수정
-4. GitHub 저장소 `dumbo-notes`(공개) 만들고 Actions로 Pages 배포 (사용자 승인 받음)
-5. 아이패드에서 펜 감 테스트 → 계속 갈지 판단 후 M1
+### M0에 들어간 것
+- PDF 렌더(보이는 페이지만, 한글 cmap 포함), 펜/형광펜/획 지우개, 색 4개·굵기 3단계
+- 필압, coalesced/predicted 포인터 이벤트, 펜슬은 스크롤 안 됨·손가락은 스크롤
+- 실행취소/다시실행, 핀치·Ctrl+휠·버튼 확대(50~400%)
+- 획마다 즉시 IndexedDB 저장, 앱 숨김/종료 시에도 저장
+- 하단 상태줄에 마지막 획 위치(쪽·정규화 좌표), 펜 입력 빈도 표시
+- JSON 내보내기 (클로드가 받을 데이터 미리보기)
+
+### 노트북에서 확인한 것
+- 샘플 PDF 렌더, 펜·형광펜·지우개, 실행취소, 확대 재렌더, 새로고침 후 복원, 콘솔 오류 없음
+- 아직 실제 아이패드 + 펜슬로는 테스트 안 함
+
+### 다음
+1. 사용자가 아이패드에서 펜 감 테스트 → 피드백
+2. 피드백 반영 후 M1 (서재: 학기>과목>강의, 올가미, 빈 페이지, 텍스트 박스, 질문 표시, 오프라인 서비스워커)
 
 ### 메모
-- 앱 표시 이름은 manifest/index.html에서 언제든 변경 가능. 저장소 이름(URL)은 바꾸지 않는 게 안전
-  (홈 화면 앱은 URL별로 저장소가 분리돼서, URL이 바뀌면 아이패드 필기가 새 앱에서 안 보임)
-- 노트북 데이터 폴더는 나중에 저장소 밖에 둘 것 (공개 저장소에 필기·PDF가 올라가지 않게)
+- 앱 표시 이름은 manifest/index.html에서 변경 가능. 저장소 이름(URL)은 바꾸지 말 것
+  (홈 화면 앱은 URL별로 저장소가 분리 → URL이 바뀌면 아이패드 필기가 새 앱에서 안 보임)
+- 노트북 데이터 폴더는 저장소 밖에 둘 것 (.gitignore에 data/ 도 막아둠)
+- 로컬 미리보기 설정: `기타 작업/.claude/launch.json` (dumbo-notes, 포트 5173, 경로 /dumbo-notes/)
