@@ -980,3 +980,8 @@ body.viewer .nav-add, body.viewer .drawer-import { display: none !important; }
 .qa-actions .qa-resolve { color: #15803d; }
 .qa-head .qa-more { margin-left: auto; font-size: 18px; }
 .qa-head .qa-more + .qa-x { margin-left: 0; }
+.qa-table { overflow-x: auto; margin: 0 0 10px; }
+.qa-table table { border-collapse: collapse; font-size: 13.5px; }
+.qa-table th,
+.qa-table td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+.qa-table th { background: #f6f6f8; font-weight: 600; }

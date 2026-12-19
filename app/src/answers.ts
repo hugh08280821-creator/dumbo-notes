@@ -76,6 +76,18 @@ export function renderMarkdown(src: string): string {
   let list: 'ul' | 'ol' | null = null;
   let para: string[] = [];
   let code: string[] | null = null;
+  let table: string[][] | null = null;
+  const cells = (l: string) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  const flushTable = () => {
+    if (!table) return;
+    const [head, ...rows] = table;
+    out.push(
+      `<div class="qa-table"><table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>` +
+        rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('') +
+        '</tbody></table></div>',
+    );
+    table = null;
+  };
   const flushPara = () => {
     if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`);
     para = [];
@@ -98,6 +110,13 @@ export function renderMarkdown(src: string): string {
       code = [];
       continue;
     }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      flushPara();
+      closeList();
+      if (!/^[\s|:-]+$/.test(line)) (table ??= []).push(cells(line)); // skip the |---| row
+      continue;
+    }
+    flushTable();
     const h = line.match(/^#{1,6}\s+(.*)$/);
     const ul = line.match(/^\s*[-*•]\s+(.*)$/);
     const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
@@ -123,6 +142,7 @@ export function renderMarkdown(src: string): string {
     }
   }
   if (code) out.push(`<pre>${esc(code.join('\n'))}</pre>`);
+  flushTable();
   flushPara();
   closeList();
   s = out.join('');
