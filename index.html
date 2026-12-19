@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Dumbo Notes" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./icon-180.png" />
+    <link rel="icon" type="image/png" href="./icon-192.png" />
+    <title>Dumbo Notes</title>
+    <script type="module" crossorigin src="/dumbo-notes/assets/index-C-gCzKTk.js"></script>
+    <link rel="stylesheet" crossorigin href="/dumbo-notes/assets/index-j1v8YiKR.css">
+  </head>
+  <body>
+    <div id="app">
+      <header class="toolbar" id="toolbar">
+        <div class="tb-group tb-left">
+          <button class="tb-btn text" id="btn-library" title="서재로"></button>
+          <span class="doc-name" id="doc-name"></span>
+        </div>
+        <div class="tb-group tb-center">
+          <div class="seg" id="tools">
+            <button class="tool" data-tool="pen"></button>
+            <button class="tool" data-tool="ballpoint"></button>
+            <button class="tool" data-tool="highlighter"></button>
+            <button class="tool" data-tool="eraser"></button>
+            <button class="tool" data-tool="lasso"></button>
+            <button class="tool" data-tool="text"></button>
+          </div>
+          <div class="sep"></div>
+          <div class="tool-options" id="tool-options"></div>
+          <div class="sep"></div>
+          <button class="tb-btn icon" id="btn-undo" title="실행 취소"></button>
+          <button class="tb-btn icon" id="btn-redo" title="다시 실행"></button>
+        </div>
+        <div class="tb-group tb-right">
+          <button class="tb-btn icon" id="btn-zoom-out" title="축소"></button>
+          <button class="tb-btn text zoom-label" id="btn-zoom-reset" title="폭 맞춤">100%</button>
+          <button class="tb-btn icon" id="btn-zoom-in" title="확대"></button>
+          <div class="sep"></div>
+          <button class="tb-btn icon" id="btn-page" title="쪽 · 빈 쪽 넣기, 내보내기"></button>
+          <button class="tb-btn icon q-count" id="btn-questions" title="질문 목록"></button>
+          <button class="tb-btn icon" id="btn-split" title="나란히 보기"></button>
+          <button class="tb-btn icon" id="btn-finger" title="손가락으로도 쓰기"></button>
+        </div>
+      </header>
+      <div id="workspace" class="workspace"></div>
+      <footer class="statusbar">
+        <span id="status-pos">아직 필기 없음</span>
+        <span id="status-rate"></span>
+        <span id="status-save"></span>
+      </footer>
+    </div>
+  </body>
+</html>
