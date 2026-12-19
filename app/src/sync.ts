@@ -2,7 +2,9 @@
 //  - the library: record by record, the newer change wins (the laptop does the merging)
 //  - PDFs: sent to the laptop once; PDFs put in the laptop's 필기 folders come back here
 //  - handwriting (one document per PDF): the newer copy wins
+//  - answers to marked questions: made on the laptop, only received (answers.ts)
 // The laptop's own viewer (mode.ts) only receives.
+import { loadAnswers, putAnswers, type AnswerDoc } from './answers';
 import { imageBlob } from './images';
 import { dropItemData, lib, rebuildThumb, saveLibrary, setSyncStatus, syncHooks, type Library, type Item } from './library';
 import { VIEWER } from './mode';
@@ -21,6 +23,10 @@ interface SyncReply {
   inks: Record<string, number>;
   imgs: string[];
 }
+interface QaReply {
+  answers: Record<string, number>; // fp → when its answers changed on the laptop
+  qa: { waiting: number; running: string | null; auto: boolean; problem: string };
+}
 
 const KEY = 'dn-sync';
 let conn: Conn | null = VIEWER ? { url: location.origin, code: '' } : JSON.parse(localStorage.getItem(KEY) || 'null');
@@ -34,6 +40,7 @@ export interface SyncEnv {
   openFps: () => Set<string>; // documents on screen: their handwriting is not replaced under them
   afterSync: (changed: boolean) => void;
   toast: (text: string, ms?: number) => void;
+  answersChanged: () => void; // new answers to show on open documents
 }
 let env: SyncEnv;
 
@@ -214,12 +221,13 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
     changed ||= got > 0;
     conn!.last = Date.now();
     saveConn();
-    if (!quiet || got || sent) {
-      env.toast(
-        got || sent
-          ? `동기화 완료 · ${[sent && `${sent}개 보냄`, got && `${got}개 받음`].filter(Boolean).join(', ')}`
-          : '동기화 완료 · 바뀐 것 없음',
-      );
+    // Answers, after our questions went up.
+    const qa = await pullAnswers(base);
+    const parts = [sent && `${sent}개 보냄`, got && `${got}개 받음`, qa.got && `질문 답 ${qa.got}개`].filter(Boolean);
+    if (!quiet || parts.length) env.toast(parts.length ? `동기화 완료 · ${parts.join(', ')}` : '동기화 완료 · 바뀐 것 없음');
+    if (qa.waiting && !VIEWER) {
+      if (qa.auto || qa.running) watchAnswers(base);
+      else if (!quiet && qa.problem) env.toast(`답을 기다리는 질문 ${qa.waiting}개 · ${qa.problem}`, 6000);
     }
     return true;
   } catch (e) {
@@ -230,6 +238,41 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
     showStatus();
     env.afterSync(changed);
   }
+}
+
+// ---------- answers ----------
+async function pullAnswers(base: string): Promise<QaReply['qa'] & { got: number }> {
+  let r: QaReply;
+  try {
+    r = (await (await call(base, '/api/qa')).json()) as QaReply;
+  } catch {
+    return { waiting: 0, running: null, auto: false, problem: '', got: 0 };
+  }
+  const fps = new Set(lib.items.map((i) => i.fp));
+  let got = 0;
+  for (const [fp, t] of Object.entries(r.answers ?? {})) {
+    if (!fps.has(fp)) continue;
+    const mine = await loadAnswers(fp);
+    if ((mine?.seen ?? 0) >= t) continue;
+    const next = (await (await call(base, `/api/answers/${encodeURIComponent(fp)}`)).json()) as AnswerDoc;
+    got += Object.keys(next.answers).filter((k) => !mine?.answers[k] || mine.answers[k].t !== next.answers[k].t).length;
+    await putAnswers({ ...next, seen: t });
+  }
+  if (got) env.answersChanged();
+  return { ...r.qa, got };
+}
+
+/** The laptop is answering right now: look again every 30 s for a while (only while the app is in front). */
+let watching: ReturnType<typeof setTimeout> | null = null;
+function watchAnswers(base: string, tries = 20) {
+  if (watching) clearTimeout(watching);
+  watching = setTimeout(async () => {
+    watching = null;
+    if (busy || document.visibilityState !== 'visible') return tries > 1 && watchAnswers(base, tries - 1);
+    const qa = await pullAnswers(base);
+    if (qa.got) env.toast(`질문 답이 왔어요 · ${qa.got}개`);
+    if (qa.waiting && (qa.auto || qa.running) && tries > 1) watchAnswers(base, tries - 1);
+  }, 30_000);
 }
 
 function deviceName() {

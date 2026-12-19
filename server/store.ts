@@ -146,6 +146,28 @@ export class Store {
     return { ink: `${dir}/${INK_DIR}/${base}${INK_SUFFIX}`, flat: `${dir}/${base}${FLAT_SUFFIX}` };
   }
 
+  /** Where a lecture's files are, for answering its questions. */
+  lecture(id: string) {
+    const item = this.item(id);
+    const fe = this.st.files[id];
+    if (!item || !fe || fe.gone) return null;
+    const c = this.course(item.courseId);
+    const s = c ? this.semester(c.semesterId) : undefined;
+    const cd = c && this.courseDir(c);
+    return {
+      item,
+      pdf: this.abs(fe.pdf),
+      ink: fe.ink ? this.abs(fe.ink) : null,
+      flat: fe.flat ? this.abs(fe.flat) : null,
+      inkUpdated: fe.inkUpdated ?? 0,
+      weekDir: path.dirname(this.abs(fe.pdf)),
+      courseDir: cd ? this.abs(cd) : null,
+      semester: s?.name ?? '',
+      course: c?.name ?? '',
+      week: c ? this.weekOf(item) : '',
+    };
+  }
+
   // ---------- what the devices see ----------
   live(): Item[] {
     return this.st.lib.items;

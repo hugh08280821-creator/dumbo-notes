@@ -1,6 +1,6 @@
 import './style.css';
 import type { RenderTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { asset, Doc, renderRegion, snapOf, TEXT_FONT, type DocPage, type Op, type Question, type Snap, type TextItem } from './doc';
+import { asset, Doc, renderRegion, snapOf, TEXT_FONT, type Ask, type DocPage, type Op, type Question, type Snap, type TextItem } from './doc';
 import {
   eraseFromStroke,
   HIGHLIGHT_ALPHA,
@@ -20,6 +20,7 @@ import {
   type Stroke,
   type Tool,
 } from './ink';
+import { answersNow, loadAnswers, plainText, questionState, renderMarkdown, thread } from './answers';
 import { icons } from './icons';
 import { imageURL, putImage } from './images';
 import {
@@ -714,6 +715,7 @@ async function openInPane(slot: number, item: Item) {
   let doc: Doc;
   try {
     doc = await acquireDoc(item);
+    await loadAnswers(item.fp).catch(() => null);
   } catch (err) {
     loading.remove();
     toast('열지 못했어요: ' + (err as Error).message);
@@ -1907,22 +1909,30 @@ function buildQuestions(pv: PageView) {
   pv.qLayer.replaceChildren();
   if (!pv.page.questions.length) return;
   const nums = questionNumbers(pv.doc);
+  const ans = answersNow(itemById(pv.doc.id)?.fp);
   for (const q of pv.page.questions) {
     const box = document.createElement('div');
-    box.className = 'q-mark';
+    const state = questionState(q, ans);
+    box.className = `q-mark ${q.resolved ? 'resolved' : state}`;
     Object.assign(box.style, { left: `${q.x * 100}%`, top: `${q.y * 100}%`, width: `${q.w * 100}%`, height: `${q.h * 100}%` });
     const badge = document.createElement('button');
     badge.className = 'q-badge';
+    badge.dataset.qid = q.id;
     badge.innerHTML = `<b>Q${nums.get(q.id)}</b>`;
     if (q.note) {
       const note = document.createElement('span');
       note.textContent = q.note;
       badge.append(note);
     }
+    const tag = document.createElement('i');
+    tag.className = 'q-state';
+    tag.textContent = q.resolved ? '해결' : state === 'answered' ? '답' : '…';
+    tag.title = q.resolved ? '해결됨' : state === 'answered' ? '답이 왔어요' : '노트북에서 답을 기다리는 중';
+    badge.append(tag);
     // pointerup, not click: the pencil's touches are cancelled on the page, so it never clicks.
     badge.addEventListener('pointerup', (e) => {
       e.stopPropagation();
-      questionMenu(pv, q, badge);
+      openQaCard(pv, q.id, badge);
     });
     box.append(badge);
     pv.qLayer.append(box);
@@ -1964,6 +1974,7 @@ function questionMenu(pv: PageView, q: Question, anchor: Element) {
         fn: async () => {
           const note = await askText(`Q${n} 메모`, q.note, '저장', { optional: true, placeholder: '궁금한 점' });
           if (note !== null) setQuestionNote(pv.doc, pv.page, q.id, note);
+          renderQaCard();
         },
       },
       {
@@ -1974,11 +1985,194 @@ function questionMenu(pv: PageView, q: Question, anchor: Element) {
           pv.page.questions = pv.page.questions.filter((x) => x.id !== q.id);
           commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
           syncViews(pv.doc, [pv.page]);
+          closeQaCard();
         },
       },
     ],
     q.note ? `Q${n} · ${q.note}` : `Q${n}`,
   );
+}
+
+// ---------- answer card (M3) ----------
+let qaCard: { el: HTMLElement; pv: PageView; qid: string; anchor: Element; cleanup: () => void } | null = null;
+
+function closeQaCard() {
+  qaCard?.cleanup();
+  qaCard?.el.remove();
+  qaCard = null;
+}
+
+/** Change one question (asks, resolved…) as an undoable edit. */
+function updateQuestion(pv: PageView, qid: string, fn: (q: Question) => Question) {
+  const before = snapOf(pv.page);
+  pv.page.questions = pv.page.questions.map((q) => (q.id === qid ? fn(q) : q));
+  commit(pv.doc, [{ page: pv.page, before, after: snapOf(pv.page) }]);
+  syncViews(pv.doc, [pv.page]);
+}
+
+function addAsk(pv: PageView, qid: string, kind: Ask['kind'], text: string) {
+  updateQuestion(pv, qid, (q) => ({ ...q, resolved: false, asks: [...(q.asks ?? []), { id: newId(), kind, text, t: Date.now() }] }));
+  statusPos.textContent = '노트북에 보낼게요 · 집에서 동기화하면 답이 와요';
+  setTimeout(() => syncNow(true), 1500); // at home it goes now; elsewhere nothing happens
+}
+
+/** The answer as a text box under the question, on the page. */
+function pasteAnswer(pv: PageView, q: Question, md: string) {
+  const before = snap(pv);
+  const size = TEXT_SIZES[0];
+  const x = clamp01(Math.min(q.x, 0.55));
+  const tx: TextItem = {
+    id: newId(),
+    x,
+    y: clamp01(Math.min(q.y + q.h + 0.01, 0.92)),
+    w: Math.max(0.4, Math.min(0.97 - x, Math.max(q.w, 0.5))),
+    h: 0,
+    text: plainText(md),
+    size,
+    color: '#1d4ed8',
+    t: Date.now(),
+  };
+  pv.texts = pv.texts.concat(tx);
+  if (pv.built) buildInk(pv);
+  const el = pv.els.get(tx.id);
+  const pageH = pv.el.getBoundingClientRect().height || 1;
+  if (el) {
+    const h = el.getBoundingClientRect().height / pageH;
+    pv.texts = pv.texts.map((t) => (t.id === tx.id ? { ...t, h } : t));
+  }
+  commit(pv.doc, [{ page: pv.page, before, after: snap(pv) }]);
+  statusPos.textContent = '답을 글 상자로 붙였어요 · 텍스트 도구로 고칠 수 있어요';
+}
+
+function openQaCard(pv: PageView, qid: string, anchor: Element) {
+  closeMenu();
+  closeQaCard();
+  const el = document.createElement('div');
+  el.className = 'qa-card';
+  document.body.append(el);
+  const outside = (e: PointerEvent) => {
+    const t = e.target as Element;
+    if (!el.contains(t) && !t.closest?.('.menu, dialog')) closeQaCard();
+  };
+  const key = (e: KeyboardEvent) => e.key === 'Escape' && closeQaCard();
+  setTimeout(() => document.addEventListener('pointerdown', outside, true));
+  document.addEventListener('keydown', key);
+  qaCard = {
+    el, pv, qid, anchor,
+    cleanup: () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('keydown', key);
+    },
+  };
+  renderQaCard();
+}
+
+function renderQaCard() {
+  if (!qaCard) return;
+  const { el, pv, qid, anchor } = qaCard;
+  const q = pv.page.questions.find((x) => x.id === qid);
+  if (!q) return closeQaCard();
+  const n = questionNumbers(pv.doc).get(q.id);
+  const turns = thread(q, answersNow(itemById(pv.doc.id)?.fp));
+  const last = turns[turns.length - 1];
+  el.replaceChildren();
+
+  const head = document.createElement('div');
+  head.className = 'qa-head';
+  head.innerHTML = `<b>Q${n}</b><span>${pv.index + 1}쪽</span>`;
+  if (q.resolved) head.insertAdjacentHTML('beforeend', '<em class="qa-done">해결됨</em>');
+  const close = document.createElement('button');
+  close.className = 'qa-x';
+  close.setAttribute('aria-label', '닫기');
+  close.textContent = '×';
+  close.onclick = closeQaCard;
+  if (!VIEWER) {
+    const more = document.createElement('button');
+    more.className = 'qa-x qa-more';
+    more.setAttribute('aria-label', '메모 고치기, 질문 표시 지우기');
+    more.textContent = '⋯';
+    more.onclick = (e) => {
+      e.stopPropagation();
+      questionMenu(pv, q, more);
+    };
+    head.append(more);
+  }
+  head.append(close);
+  el.append(head);
+
+  const body = document.createElement('div');
+  body.className = 'qa-body';
+  for (const t of turns) {
+    const ask = document.createElement('div');
+    ask.className = `qa-ask ${t.kind}`;
+    ask.textContent =
+      t.kind === 'redo' ? '다시 답해 달라고 했어요' : t.text || (t.kind === 'first' ? '(메모 없이 이 부분을 표시했어요)' : '');
+    body.append(ask);
+    const a = document.createElement('div');
+    if (t.answer) {
+      a.className = 'qa-answer';
+      a.innerHTML = renderMarkdown(t.answer.a);
+    } else {
+      a.className = 'qa-answer pending';
+      a.textContent = '노트북에서 답을 만드는 중이에요 · 집에서 동기화하면 와요';
+    }
+    body.append(a);
+  }
+  el.append(body);
+
+  if (!VIEWER) {
+    const row = document.createElement('div');
+    row.className = 'qa-actions';
+    const btn = (label: string, fn: () => void, cls = '') => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      if (cls) b.className = cls;
+      b.onclick = (e) => {
+        e.stopPropagation();
+        fn();
+      };
+      row.append(b);
+      return b;
+    };
+    btn('이어서 묻기', async () => {
+      const text = await askText(`Q${n} 이어서 묻기`, '', '보내기', { placeholder: '더 궁금한 점' });
+      if (text) addAsk(pv, q.id, 'follow', text);
+      renderQaCard();
+    });
+    if (last.answer) {
+      btn('다시 답하기', () => {
+        addAsk(pv, q.id, 'redo', '');
+        renderQaCard();
+      });
+      btn('필기로 붙이기', () => {
+        pasteAnswer(pv, q, last.answer!.a);
+        closeQaCard();
+      });
+    }
+    btn(q.resolved ? '해결 취소' : '해결됨', () => {
+      updateQuestion(pv, q.id, (x) => ({ ...x, resolved: !x.resolved }));
+      renderQaCard();
+    }, 'qa-resolve');
+    el.append(row);
+  }
+
+  // Beside the question, inside the window (the badge may have been rebuilt meanwhile).
+  const badge = anchor.isConnected ? anchor : pv.qLayer.querySelector(`[data-qid="${q.id}"]`);
+  if (badge) qaCard.anchor = badge;
+  const r = (badge ?? anchor).getBoundingClientRect();
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  let left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+}
+
+/** New answers arrived from the laptop. */
+function answersChanged() {
+  for (const v of viewers) refreshQuestionNumbers(v.doc);
+  renderQaCard();
 }
 
 function updateQuestionButton() {
@@ -2576,6 +2770,7 @@ async function boot() {
       saveSession();
     },
     toast,
+    answersChanged,
   });
   const session = JSON.parse(localStorage.getItem('dn-session') || 'null') as { panes?: string[] } | null;
   const items = (session?.panes ?? []).map(itemById).filter((i): i is Item => !!i);

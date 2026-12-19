@@ -1,6 +1,6 @@
 # 진행 상황
 
-## 현재 단계: M2 완료 + study-os 연계 ① 주차 폴더 구조 완료 (2026-12-20). 다음은 ② M3 질문 답 카드
+## 현재 단계: study-os 연계 ① 주차 폴더 + ② M3 질문 답 카드 완료 (2026-12-20). 남은 일: 노트북 Claude Code 로그인(`node qa-cli.ts login`) 후 자동 답 확인, 다음은 ③ 학습앱을 Dumbo 안에
 
 - 주소: https://hugh08280821-creator.github.io/dumbo-notes/
 - 저장소: https://github.com/hugh08280821-creator/dumbo-notes (공개, 코드만)
@@ -99,7 +99,15 @@
      서재 과목 화면 주차별 묶음 + 「주차 바꾸기」 + 학기 「개강일」, 서버 scan(주차 폴더, study-app·숨김 폴더 건너뜀, PDF 종류 분류),
      노트북 페이지 「아이패드로 안 보낸 PDF → 아이패드로 보내기」(POST /pick, 노트북 localhost 페이지에서만),
      필기 데이터는 `<주차>\.dumbo\`, 옛 `<과목>\필기\` 강의는 동기화 때 자동 이동. DUMBO_HOME 환경 변수로 시험용 서버 분리 가능
-   - 다음: ② M3 질문 답 카드
+   - **② M3 질문 답 카드 완료 (2026-12-20)** — 결정: 답 만들기 둘 다(자동+직접), 맥락 = 그 쪽 전체+강의 자료, 카드 = 질문 배지 눌러 펼침,
+     카드 기능 = 이어서 묻기·해결됨·필기로 붙이기·다시 답하기
+     - 질문 데이터: Question.asks[{id,text,t,kind:'follow'|'redo'}]·resolved (필기 문서에 들어가 아이패드가 주인). 첫 ask id = 질문 id
+     - 답: 노트북 `~/.dumbo-notes/answers/<fp>.json` {answers: askId→{a(마크다운+LaTeX),t,by}} → 앱 IDB `ans:<fp>`. API GET /api/qa, /api/answers/:fp
+     - 서버 server/qa.ts: pending() → prepare()(qa_render.py로 (필기).pdf 쪽 그림 page.png·crop.png + 강의 글자 → qa-work/<askId>/context.md)
+       → QA 러너가 `claude -p`(Read·Glob·Grep만, 과목 폴더 add-dir) 하나씩. claude 찾기: DUMBO_CLAUDE → PATH → ~/.local/bin → 데스크톱 앱 동봉본(최신 버전)
+     - 직접: server/qa-cli.ts list/answer/login + 사용자 스킬 `~/.claude/skills/dumbo-notes` ("질문 답해줘")
+     - 앱: 배지 상태(… 기다림 / 답 / 해결), 답 카드(KaTeX), 이어서 묻기·다시 답하기는 1.5초 뒤 조용히 동기화, 노트북이 답하는 중이면 30초마다 답 가져옴
+     - 2026-12-20 확인: 노트북 Claude Code 로그인이 만료돼 자동 답은 아직 실패("auth login" 필요). 직접 답 흐름·카드·필기로 붙이기는 시험 서버로 확인
 3. 최종 목표 (2026-12-20 사용자): **Dumbo Notes 하나에서 필기 + Claude가 만든 학습자료 + study-os 학습앱**까지
    - 학습앱 열기: 집에서 동기화할 때 노트북이 빌드한 study-os 과목 앱(SO/dist/<id>)을 아이패드에 받아 저장 → 강의실에서도 오프라인으로 열림
      (같은 출처에서 서비스 워커가 저장본을 내주는 방식 검토. 과목 내용은 공개 저장소·GitHub Pages에 절대 올리지 않음)

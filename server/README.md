@@ -37,3 +37,16 @@ node main.ts --root "C:\Users\<사용자>\Desktop"
 ```
 
 설정·인증서·기록은 `~/.dumbo-notes` 에 있어요. 저장소에는 절대 들어가지 않아요.
+
+## 질문 답 (M3)
+
+아이패드에서 올가미로 「질문」 표시를 하면, 동기화 때 노트북이 Claude로 답을 만들어 질문 자리에 답 카드로 붙여요.
+카드에서 이어서 묻기 · 다시 답하기 · 필기로 붙이기(글 상자로) · 해결됨을 할 수 있어요.
+
+- **저절로**: 동기화로 새 질문이 오면 서버가 Claude Code를 몰래 실행(`claude -p`)해서 하나씩 답해요. 쪽 그림(필기 포함)과 강의 PDF 글자,
+  같은 주차 폴더 자료, study-os 단원을 보고 답해요. 처음 한 번 로그인이 필요해요 (PowerShell, 이 폴더에서):
+  `node qa-cli.ts login` → 브라우저에서 로그인. 답을 만드는 동안 앱을 켜 두면 30초마다 답을 가져와요.
+- **직접**: 노트북 Claude Code에서 "질문 답해줘" (사용자 스킬 `dumbo-notes`) — `node qa-cli.ts list`로 기다리는 질문과 그림 파일을 보고
+  `node qa-cli.ts answer <askId> <답.md>`로 저장.
+- 답은 `~/.dumbo-notes/answers/<PDF 지문>.json`, 작업 파일은 `~/.dumbo-notes/qa-work/`. 질문 자체(메모·이어서 묻기·해결됨)는 필기 데이터에 있어요.
+- 상태는 `http://localhost:8764`의 「질문 답」.

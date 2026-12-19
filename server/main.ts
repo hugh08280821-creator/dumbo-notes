@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureCerts, type ServerCert } from './certs.ts';
 import { lanAddresses, loadConfig, log, saveConfig } from './config.ts';
 import type { InkDoc } from './flatten.ts';
+import { answersIndex, pending, prepare, QA, readAnswers, writeAnswer } from './qa.ts';
 import { Store, type Lib } from './store.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -36,6 +37,7 @@ if (argRoot > 0) {
 }
 
 await store.load();
+const qa = new QA(store);
 
 // ---------- PDF facts (same fingerprint as pdf.js in the app) ----------
 const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -199,6 +201,19 @@ function othersSection() {
   return `<h2>아이패드로 안 보낸 PDF</h2><div class="card"><div class="muted">강의 슬라이드는 저절로 가요. 과제·기출 같은 PDF는 필기하고 싶은 것만 보내세요. 다음 동기화 때 서재에 들어가요.</div>${rows}</div>`;
 }
 
+function qaSection() {
+  const s = qa.status;
+  const state = s.running
+    ? '지금 답을 만드는 중이에요'
+    : s.auto
+      ? '동기화하면 노트북이 알아서 답해요'
+      : s.problem || '자동 답 꺼짐';
+  const login = /로그인|Claude Code가 없/.test(s.problem)
+    ? `<br><span class="muted">자동으로 답하려면 이 노트북에서 Claude Code 로그인이 한 번 필요해요 (server/README.md「질문 답」).</span>`
+    : '';
+  return `<h2>질문 답</h2><div class="card">답을 기다리는 질문 ${s.waiting}개 · ${esc(state)}${login}</div>`;
+}
+
 function setupPage(req: http.IncomingMessage) {
   const host = (req.headers.host ?? '').replace(/:\d+$/, '');
   const addrs = syncAddresses(host);
@@ -212,6 +227,7 @@ function setupPage(req: http.IncomingMessage) {
 <span class="muted">데이터 폴더</span> <code>${esc(store.root)}</code><br>
 <span class="muted">마지막 동기화</span> ${last ? esc(new Date(last.at).toLocaleString('ko-KR')) + ' · ' + esc(last.device) : '아직 없음'}</div>
 <a class="btn" href="/dumbo-notes/">노트북에서 필기 보기</a>
+${qaSection()}
 ${othersSection()}
 <h2>아이패드 · 아이폰 연결 (처음 한 번)</h2>
 <div class="card"><ol>
@@ -259,7 +275,17 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       await store.finish();
       return { ...store.summary(), imgs: await store.imageKeys(), now: Date.now() };
     });
-    return send(res, 200, out);
+    qa.kick();
+    const answers = answersIndex(out.lib.items.map((i) => i.fp));
+    return send(res, 200, { ...out, answers, qa: await qa.refresh() });
+  }
+
+  if (what === 'qa' && method === 'GET') {
+    return send(res, 200, { answers: answersIndex(store.live().map((i) => i.fp)), qa: await qa.refresh() });
+  }
+
+  if (what === 'answers' && method === 'GET') {
+    return send(res, 200, await readAnswers(id));
   }
 
   if (what === 'pdf') {
@@ -293,6 +319,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
         await store.putInk(item, doc);
         await store.finish();
       });
+      qa.kick();
       return send(res, 200, { ok: true });
     }
   }
@@ -342,6 +369,33 @@ function handler(secure: boolean, certs: () => ServerCert) {
       if (p === '/' && secure) {
         return send(res, 200, page('연결 OK', `<h1 class="ok">연결 OK</h1><p>인증서가 신뢰되어 있어요. 이제 Dumbo Notes 앱에서 동기화할 수 있어요.</p>`), MIME['.html']);
       }
+      if (p.startsWith('/qa/')) {
+        // For qa-cli.ts on this laptop (a Claude Code session answering by hand). The custom header
+        // keeps web pages out: a browser can't send it without asking first, and we never say yes.
+        if (secure || !isLocalPage(req) || req.headers['x-dumbo'] !== '1' || req.headers.origin) return send(res, 403, { error: 'forbidden' });
+        if (p === '/qa/list' && req.method === 'GET') {
+          const list = await pending(store);
+          const out = [];
+          for (const it of list) {
+            try {
+              const { dir, context } = await prepare(store, it);
+              out.push({ askId: it.askId, q: `Q${it.qn}`, kind: it.kind, dir, context });
+            } catch (e) {
+              out.push({ askId: it.askId, q: `Q${it.qn}`, error: (e as Error).message });
+            }
+          }
+          return send(res, 200, { pending: out });
+        }
+        if (p === '/qa/answer' && req.method === 'POST') {
+          const b = JSON.parse((await body(req)).toString('utf8') || '{}') as { askId?: string; text?: string };
+          const it = (await pending(store)).find((x) => x.askId === b.askId);
+          if (!it || !b.text?.trim()) return send(res, 400, { error: it ? 'empty answer' : 'no such question waiting' });
+          await writeAnswer(it.fp, it.askId, b.text, 'laptop');
+          log('질문에 답함 (노트북에서)', `Q${it.qn}`, it.askId);
+          return send(res, 200, { ok: true });
+        }
+        return send(res, 404, { error: 'not found' });
+      }
       if (p === '/pick' && req.method === 'POST') {
         // Only from the page above, opened on this laptop.
         if (secure || !isLocalPage(req) || req.headers.origin !== `http://${req.headers.host}`) return send(res, 403, 'forbidden', 'text/plain');
@@ -362,6 +416,7 @@ function handler(secure: boolean, certs: () => ServerCert) {
             await store.scan(pdfInfo); // show PDFs added since the last sync
             await store.finish();
           });
+          await qa.refresh();
         }
         return send(res, 200, setupPage(req), MIME['.html']);
       }
@@ -418,5 +473,6 @@ const listen = (srv: http.Server, port: number, what: string) =>
 
 await listen(httpServer, config.httpPort, '연결 안내·노트북 보기 (http)');
 await listen(httpsServer, config.httpsPort, '동기화 (https)');
+qa.kick(15_000); // questions left from before a restart
 log('데이터 폴더:', store.root);
 log(`노트북에서 열기: http://localhost:${config.httpPort}`);

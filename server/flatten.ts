@@ -25,7 +25,14 @@ interface TextItem {
   color: string;
   t: number;
 }
-interface Question {
+/** A follow-up ("이어서 묻기") or a request for a new answer ("다시 답하기") on a question. */
+export interface Ask {
+  id: string;
+  text: string;
+  t: number;
+  kind: 'follow' | 'redo';
+}
+export interface Question {
   id: string;
   x: number;
   y: number;
@@ -33,6 +40,8 @@ interface Question {
   h: number;
   note: string;
   t: number;
+  asks?: Ask[];
+  resolved?: boolean;
 }
 interface SavedPage {
   s?: Stroke[];

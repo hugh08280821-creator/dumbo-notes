@@ -34,7 +34,15 @@ export interface TextItem {
   t: number;
 }
 
-/** A region marked "질문" for Claude, with an optional memo. */
+/** A follow-up ("이어서 묻기") or a request for a new answer ("다시 답하기"). */
+export interface Ask {
+  id: string;
+  text: string;
+  t: number;
+  kind: 'follow' | 'redo';
+}
+
+/** A region marked "질문" for Claude, with an optional memo; answers come from the laptop (answers.ts). */
 export interface Question {
   id: string;
   x: number;
@@ -43,6 +51,8 @@ export interface Question {
   h: number;
   note: string;
   t: number;
+  asks?: Ask[];
+  resolved?: boolean;
 }
 
 export interface DocPage {
