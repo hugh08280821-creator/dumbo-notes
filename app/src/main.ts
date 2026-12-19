@@ -1953,7 +1953,19 @@ async function addQuestion(pv: PageView, [x, y, w, h]: number[]) {
   const n = questionNumbers(pv.doc).get(q.id);
   const note = await askText(`Q${n} 메모 (안 써도 돼요)`, '', '저장', { optional: true, placeholder: '궁금한 점을 적거나 비워 두세요' });
   if (note) setQuestionNote(pv.doc, pv.page, q.id, note);
-  statusPos.textContent = `Q${n} 표시했어요 · 나중에 Claude가 이 영역을 보고 답해요`;
+  statusPos.textContent = `Q${n} 표시했어요 · 집 와이파이면 바로 노트북으로 가고, 아니면 집에서 동기화할 때 가요`;
+  sendQuestionsSoon();
+}
+
+/** At home the laptop gets new questions right away; elsewhere the quiet sync just finds no laptop. */
+let sendTimer: ReturnType<typeof setTimeout> | null = null;
+function sendQuestionsSoon() {
+  if (VIEWER) return;
+  if (sendTimer) clearTimeout(sendTimer);
+  sendTimer = setTimeout(() => {
+    sendTimer = null;
+    syncNow(true);
+  }, 1500);
 }
 
 function setQuestionNote(doc: Doc, page: DocPage, id: string, note: string) {
@@ -1973,7 +1985,10 @@ function questionMenu(pv: PageView, q: Question, anchor: Element) {
         label: q.note ? '메모 고치기' : '메모 쓰기',
         fn: async () => {
           const note = await askText(`Q${n} 메모`, q.note, '저장', { optional: true, placeholder: '궁금한 점' });
-          if (note !== null) setQuestionNote(pv.doc, pv.page, q.id, note);
+          if (note !== null) {
+            setQuestionNote(pv.doc, pv.page, q.id, note);
+            sendQuestionsSoon();
+          }
           renderQaCard();
         },
       },
@@ -2012,8 +2027,8 @@ function updateQuestion(pv: PageView, qid: string, fn: (q: Question) => Question
 
 function addAsk(pv: PageView, qid: string, kind: Ask['kind'], text: string) {
   updateQuestion(pv, qid, (q) => ({ ...q, resolved: false, asks: [...(q.asks ?? []), { id: newId(), kind, text, t: Date.now() }] }));
-  statusPos.textContent = '노트북에 보낼게요 · 집에서 동기화하면 답이 와요';
-  setTimeout(() => syncNow(true), 1500); // at home it goes now; elsewhere nothing happens
+  statusPos.textContent = '노트북에 보낼게요 · 집 와이파이가 아니면 집에서 동기화할 때 가요';
+  sendQuestionsSoon();
 }
 
 /** The answer as a text box under the question, on the page. */
