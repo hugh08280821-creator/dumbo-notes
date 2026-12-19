@@ -137,3 +137,48 @@ export async function confirmBox(title: string, message: string, ok = '확인', 
   });
   return r === 'ok';
 }
+
+export interface Field {
+  label: string;
+  value?: string;
+  placeholder?: string;
+  type?: string;
+}
+
+/** Several text fields in one dialog. `extra` is shown between the title and the fields. */
+export function askForm(title: string, fields: Field[], ok = '확인', extra?: HTMLElement): Promise<string[] | null> {
+  let values: string[] = [];
+  return dialog((d, done) => {
+    const form = document.createElement('form');
+    const h = document.createElement('h2');
+    h.textContent = title;
+    form.append(h);
+    if (extra) form.append(extra);
+    const inputs = fields.map((f) => {
+      const label = document.createElement('label');
+      label.className = 'dlg-label';
+      label.textContent = f.label;
+      const input = document.createElement('input');
+      input.value = f.value ?? '';
+      input.autocomplete = 'off';
+      input.autocapitalize = 'off';
+      input.spellcheck = false;
+      if (f.type) input.type = f.type;
+      if (f.placeholder) input.placeholder = f.placeholder;
+      label.append(input);
+      form.append(label);
+      return input;
+    });
+    const submit = () => {
+      values = inputs.map((i) => i.value.trim());
+      done('ok');
+    };
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      submit();
+    };
+    buttons(form, ok, false, submit, () => done(null));
+    d.append(form);
+    setTimeout(() => inputs.find((i) => !i.value)?.focus());
+  }).then((r) => (r === 'ok' ? values : null));
+}

@@ -1,0 +1,277 @@
+// Sync with the laptop server over home Wi-Fi (M2).
+//  - the library: record by record, the newer change wins (the laptop does the merging)
+//  - PDFs: sent to the laptop once; PDFs put in the laptop's 필기 folders come back here
+//  - handwriting (one document per PDF): the newer copy wins
+// The laptop's own viewer (mode.ts) only receives.
+import { imageBlob } from './images';
+import { dropItemData, lib, rebuildThumb, saveLibrary, setSyncStatus, syncHooks, type Library, type Item } from './library';
+import { VIEWER } from './mode';
+import { kvGet, kvKeys, kvSet } from './store';
+import { askForm } from './ui';
+
+interface Conn {
+  url: string; // https://<laptop>:8765
+  code: string;
+  alts?: string[]; // other addresses of the same laptop (learned from the server)
+  last?: number; // last successful sync
+}
+interface SyncReply {
+  lib: Required<Pick<Library, 'semesters' | 'courses' | 'items'>> & { deleted: Record<string, number> };
+  pdfs: string[];
+  inks: Record<string, number>;
+  imgs: string[];
+}
+
+const KEY = 'dn-sync';
+let conn: Conn | null = VIEWER ? { url: location.origin, code: '' } : JSON.parse(localStorage.getItem(KEY) || 'null');
+const saveConn = () => !VIEWER && localStorage.setItem(KEY, JSON.stringify(conn));
+
+let busy = false;
+let lastTry = 0;
+
+export interface SyncEnv {
+  beforeSync: () => Promise<unknown>; // save open documents first
+  openFps: () => Set<string>; // documents on screen: their handwriting is not replaced under them
+  afterSync: (changed: boolean) => void;
+  toast: (text: string, ms?: number) => void;
+}
+let env: SyncEnv;
+
+export function setupSync(e: SyncEnv) {
+  env = e;
+  syncHooks.sync = () => (conn ? syncNow(false) : connectDialog());
+  syncHooks.settings = () => connectDialog();
+  showStatus();
+  // At home: sync once when the app opens or comes back after a while. Quietly: away from
+  // home the laptop just isn't there.
+  if (conn) setTimeout(() => syncNow(true), 1500);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && conn && Date.now() - lastTry > 5 * 60_000) syncNow(true);
+  });
+}
+
+function ago(t: number) {
+  const m = Math.round((Date.now() - t) / 60_000);
+  if (m < 1) return '방금';
+  if (m < 60) return `${m}분 전`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}시간 전`;
+  const d = new Date(t);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function showStatus() {
+  const link = VIEWER
+    ? `노트북 보기 전용${conn?.last ? ' · ' + ago(conn.last) + ' 받음' : ''}`
+    : !conn
+      ? '노트북 연결하기'
+      : `노트북 · ${conn.last ? ago(conn.last) + ' 동기화' : '아직 동기화 안 함'}`;
+  setSyncStatus(busy, link);
+}
+setInterval(() => !busy && showStatus(), 60_000);
+
+// ---------- connecting ----------
+function normalizeUrl(input: string): string | null {
+  const m = input.trim().match(/^(?:https?:\/\/)?([^/:\s]+)(?::(\d+))?/i);
+  if (!m) return null;
+  const port = !m[2] || m[2] === '8764' ? '8765' : m[2];
+  return `https://${m[1]}:${port}`;
+}
+function normalizeCode(input: string) {
+  const c = input.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return c.length === 8 ? `${c.slice(0, 4)}-${c.slice(4)}` : c;
+}
+
+async function connectDialog() {
+  if (VIEWER) return syncNow(false);
+  const help = document.createElement('div');
+  help.className = 'dlg-help';
+  help.innerHTML = `
+    <p>노트북에서 <b>http://localhost:8764</b> 를 열면 주소와 연결 코드가 보여요.</p>
+    <p>처음 한 번은 이 아이패드의 <b>Safari</b>로 노트북 안내 페이지(<b>http://노트북주소:8764</b>)를 열어 인증서를 설치하고 신뢰로 켜 주세요.</p>`;
+  const r = await askForm(
+    '노트북 연결',
+    [
+      { label: '노트북 주소', value: conn?.url ?? '', placeholder: '예: 192.168.0.12' },
+      { label: '연결 코드', value: conn?.code ?? '', placeholder: 'XXXX-XXXX' },
+    ],
+    '연결하고 동기화',
+    help,
+  );
+  if (!r) return;
+  const url = normalizeUrl(r[0]);
+  const code = normalizeCode(r[1]);
+  if (!url || !code) return env.toast('주소와 연결 코드를 모두 넣어 주세요');
+  conn = { url, code, last: conn?.url === url ? conn.last : undefined };
+  saveConn();
+  showStatus();
+  await syncNow(false);
+}
+
+class SyncError extends Error {}
+
+async function call(base: string, path: string, init: RequestInit = {}, timeout = 60_000): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (conn?.code) headers.set('Authorization', 'Bearer ' + conn.code);
+  const res = await fetch(base + path, { ...init, headers, cache: 'no-store', signal: AbortSignal.timeout(timeout) });
+  if (res.status === 401) throw new SyncError('연결 코드가 맞지 않아요. 노트북 화면(http://localhost:8764)의 코드를 확인하세요.');
+  if (!res.ok) throw new SyncError(`노트북이 요청을 거절했어요 (${res.status})`);
+  return res;
+}
+
+/** The first address of the laptop that answers. */
+async function reach(quiet: boolean): Promise<string> {
+  const urls = [conn!.url, ...(conn!.alts ?? []).filter((u) => u !== conn!.url)];
+  for (const u of urls) {
+    try {
+      const hello = (await (await call(u, '/api/hello', {}, quiet ? 2500 : 6000)).json()) as { addresses?: string[] };
+      if (!VIEWER && hello.addresses?.length) conn!.alts = hello.addresses;
+      return u;
+    } catch (e) {
+      if (e instanceof SyncError) throw e;
+    }
+  }
+  throw new SyncError(
+    '노트북에 연결하지 못했어요. 같은 와이파이인지, 노트북 서버가 켜져 있는지, 인증서를 설치하고 신뢰로 켰는지 확인하세요.',
+  );
+}
+
+// ---------- one sync ----------
+export async function syncNow(quiet: boolean): Promise<boolean> {
+  if (!conn || busy) return false;
+  busy = true;
+  lastTry = Date.now();
+  showStatus();
+  let changed = false;
+  try {
+    const base = await reach(quiet);
+    await env.beforeSync();
+    const reply = (await (
+      await call(base, '/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device: deviceName(), lib: VIEWER ? undefined : libForSync() }),
+      })
+    ).json()) as SyncReply;
+    changed = await applyLibrary(reply.lib);
+
+    const localPdfs = new Set((await kvKeys('pdf:')).map((k) => k.slice(4)));
+    const remotePdfs = new Set(reply.pdfs);
+    const remoteImgs = new Set(reply.imgs);
+    const open = env.openFps();
+    const thumbs = new Set<Item>();
+    let sent = 0;
+    let got = 0;
+
+    for (const item of lib.items.slice()) {
+      const here = localPdfs.has(item.id);
+      // PDF
+      if (here && !remotePdfs.has(item.id) && !VIEWER) {
+        const blob = await kvGet<Blob>('pdf:' + item.id);
+        if (blob) {
+          await call(base, `/api/pdf/${encodeURIComponent(item.id)}`, { method: 'PUT', body: blob }, 300_000);
+          sent++;
+        }
+      } else if (!here && remotePdfs.has(item.id)) {
+        const blob = await (await call(base, `/api/pdf/${encodeURIComponent(item.id)}`, {}, 300_000)).blob();
+        await kvSet('pdf:' + item.id, new Blob([blob], { type: 'application/pdf' }));
+        thumbs.add(item);
+        got++;
+      }
+      // Handwriting
+      const doc = await kvGet<{ updated?: number; pages?: Record<string, unknown> }>('ink:' + item.fp);
+      const mine = doc?.updated ?? 0;
+      const theirs = reply.inks[item.fp] ?? 0;
+      if (mine > theirs && !VIEWER && doc) {
+        for (const key of imageKeys(doc)) {
+          if (remoteImgs.has(key)) continue;
+          const b = await imageBlob(key);
+          if (b) await call(base, `/api/img/${encodeURIComponent(key)}`, { method: 'PUT', body: b });
+          remoteImgs.add(key);
+        }
+        await call(base, `/api/ink/${encodeURIComponent(item.fp)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(doc),
+        });
+        sent++;
+      } else if (theirs > mine && !open.has(item.fp)) {
+        const next = await (await call(base, `/api/ink/${encodeURIComponent(item.fp)}`)).json();
+        for (const key of imageKeys(next)) {
+          if (await kvGet('img:' + key)) continue;
+          try {
+            await kvSet('img:' + key, await (await call(base, `/api/img/${encodeURIComponent(key)}`)).blob());
+          } catch {
+            /* a missing picture only leaves a gap */
+          }
+        }
+        await kvSet('ink:' + item.fp, next);
+        thumbs.add(item);
+        got++;
+      }
+    }
+    for (const item of thumbs) await rebuildThumb(item).catch(() => {});
+    changed ||= got > 0;
+    conn!.last = Date.now();
+    saveConn();
+    if (!quiet || got || sent) {
+      env.toast(
+        got || sent
+          ? `동기화 완료 · ${[sent && `${sent}개 보냄`, got && `${got}개 받음`].filter(Boolean).join(', ')}`
+          : '동기화 완료 · 바뀐 것 없음',
+      );
+    }
+    return true;
+  } catch (e) {
+    if (!quiet) env.toast(e instanceof SyncError ? e.message : `동기화 실패: ${(e as Error).message}`, 6000);
+    return false;
+  } finally {
+    busy = false;
+    showStatus();
+    env.afterSync(changed);
+  }
+}
+
+function deviceName() {
+  if (VIEWER) return '노트북 보기';
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return '아이폰';
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return '아이패드';
+  return '브라우저';
+}
+
+function libForSync() {
+  return {
+    semesters: lib.semesters,
+    courses: lib.courses,
+    items: lib.items.map(({ id, name, courseId, fp, pages, added, u }) => ({ id, name, courseId, fp, pages, added, u })),
+    deleted: lib.deleted ?? {},
+  };
+}
+
+/** Take the laptop's merged library; keep what only matters on this device (opened, thumbnail). */
+async function applyLibrary(remote: SyncReply['lib']): Promise<boolean> {
+  const before = JSON.stringify(libForSync());
+  const mine = new Map(lib.items.map((i) => [i.id, i]));
+  const keep = new Set(remote.items.map((i) => i.id));
+  const removed = lib.items.filter((i) => !keep.has(i.id));
+  lib.semesters = remote.semesters;
+  lib.courses = remote.courses;
+  lib.deleted = remote.deleted;
+  lib.items = remote.items.map((r) => {
+    const m = mine.get(r.id);
+    return { ...r, opened: m?.opened ?? 0, thumbAt: m?.thumbAt ?? 0 };
+  });
+  await saveLibrary();
+  for (const it of removed) await dropItemData(it);
+  return JSON.stringify(libForSync()) !== before;
+}
+
+function imageKeys(doc: unknown): string[] {
+  const pages = (doc as { pages?: Record<string, unknown> })?.pages ?? {};
+  const out: string[] = [];
+  for (const p of Object.values(pages)) {
+    if (p && !Array.isArray(p)) for (const im of (p as { i?: { blob: string }[] }).i ?? []) out.push(im.blob);
+  }
+  return out;
+}

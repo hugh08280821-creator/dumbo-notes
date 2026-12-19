@@ -43,8 +43,10 @@ import {
   showLibrary,
   type Item,
 } from './library';
+import { VIEWER } from './mode';
 import { closePalette, HL_PRESETS, openPalette, PEN_PRESETS } from './palette';
 import { kvDel, kvGet, kvSet, requestPersistence } from './store';
+import { setupSync, syncNow } from './sync';
 import { askText, closeMenu, openMenu } from './ui';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -870,7 +872,9 @@ async function goLibrary() {
     mode: 'browse',
     onOpen: (item) => openInPane(0, item),
     onImport: (files, courseId) => importFiles(files, courseId, (item) => openInPane(0, item)),
-  });  applyUpdate();
+  });
+  applyUpdate();
+  if (VIEWER) syncNow(true); // the laptop view: pick up what the iPad sent
 }
 
 /** Choose a document for a pane from the library (the same PDF is allowed too). */
@@ -1043,6 +1047,7 @@ function updateZoomLabel() {
 
 // ---------- pointer helpers ----------
 function canDraw(e: PointerEvent) {
+  if (VIEWER) return false; // the laptop only shows the notes
   if (e.pointerType === 'pen') return true;
   if (e.pointerType === 'mouse') return e.button === 0;
   return settings.finger && e.isPrimary;
@@ -1950,6 +1955,7 @@ function setQuestionNote(doc: Doc, page: DocPage, id: string, note: string) {
 
 function questionMenu(pv: PageView, q: Question, anchor: Element) {
   const n = questionNumbers(pv.doc).get(q.id);
+  if (VIEWER) return openMenu(anchor, [], q.note ? `Q${n} · ${q.note}` : `Q${n}`);
   openMenu(
     anchor,
     [
@@ -2410,6 +2416,7 @@ syncFinger();
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
   e.preventDefault();
+  if (VIEWER) return;
   const files = Array.from(e.dataTransfer?.files ?? []);
   if (!files.length) return;
   if (libraryVisible()) {
@@ -2456,6 +2463,7 @@ window.addEventListener('keydown', (e) => {
     if (key === 'escape') closeDrawer();
     return;
   }
+  if (VIEWER) return;
   if (mod && key === 'z') {
     e.preventDefault();
     if (e.shiftKey) redo();
@@ -2548,11 +2556,35 @@ async function boot() {
   requestPersistence();
   kvSet('clipboard', null).catch(() => {}); // the copy no longer outlives the app (older versions kept it)
   mountLibrary(document.body);
-  if (!(await loadLibrary())) await migrate();
+  if (!(await loadLibrary())) {
+    if (VIEWER) await saveLibrary(); // everything comes from the laptop's folders
+    else await migrate();
+  }
+  setupSync({
+    beforeSync: saveAll,
+    openFps: () => new Set(viewers.map((v) => v.item.fp)),
+    afterSync: (changed) => {
+      if (!changed) return;
+      refreshLibrary();
+      for (const v of viewers) {
+        // The library records were replaced by the merged ones (the same PDF on both sides → one entry).
+        const it = itemById(v.item.id) ?? lib.items.find((i) => i.fp === v.item.fp);
+        if (it) v.item = it;
+        v.title.textContent = v.item.name;
+      }
+      setActive(activeViewer);
+      saveSession();
+    },
+    toast,
+  });
   const session = JSON.parse(localStorage.getItem('dn-session') || 'null') as { panes?: string[] } | null;
   const items = (session?.panes ?? []).map(itemById).filter((i): i is Item => !!i);
   if (!items.length) return goLibrary();
   for (const [slot, item] of items.slice(0, 2).entries()) await openInPane(slot, item);
+}
+if (VIEWER) {
+  document.body.classList.add('viewer');
+  statusPos.textContent = '노트북 보기 전용 · 필기는 아이패드에서';
 }
 setupOffline();
 boot().catch((err) => {

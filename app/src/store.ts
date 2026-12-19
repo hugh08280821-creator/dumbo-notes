@@ -22,6 +22,9 @@ function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T
 export const kvGet = <T>(key: string) => tx<T | undefined>('readonly', (s) => s.get(key));
 export const kvSet = (key: string, value: unknown) => tx('readwrite', (s) => s.put(value, key));
 export const kvDel = (key: string) => tx('readwrite', (s) => s.delete(key));
+/** Keys that start with `prefix` (without loading the values). */
+export const kvKeys = (prefix: string) =>
+  tx<IDBValidKey[]>('readonly', (s) => s.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'))).then((ks) => ks.map(String));
 
 export async function requestPersistence(): Promise<boolean> {
   try {

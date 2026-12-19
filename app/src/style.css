@@ -846,3 +846,35 @@ body.in-library #app { visibility: hidden; }
 .dlg input::placeholder { color: var(--muted); }
 
 .sel-box.empty { border-color: #f08c00; background: rgba(255, 166, 0, 0.06); }
+
+/* ---------- sync with the laptop (M2) ---------- */
+.lib-sync { display: inline-flex; align-items: center; gap: 6px; height: 38px; background: #fff; border: 1px solid var(--line); }
+.lib-sync .sync-ico {
+  width: 16px; height: 16px; flex: none;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 11a8 8 0 0 0-14.5-4.6L4 8'/%3E%3Cpath d='M4 3v5h5'/%3E%3Cpath d='M4 13a8 8 0 0 0 14.5 4.6L20 16'/%3E%3Cpath d='M20 21v-5h-5'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 11a8 8 0 0 0-14.5-4.6L4 8'/%3E%3Cpath d='M4 3v5h5'/%3E%3Cpath d='M4 13a8 8 0 0 0 14.5 4.6L20 16'/%3E%3Cpath d='M20 21v-5h-5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.library.syncing .sync-ico { animation: spin 1s linear infinite; }
+.lib-sync:disabled { opacity: 0.75; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.lib-link {
+  margin-top: auto;
+  text-align: left;
+  padding: 10px;
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  background: none;
+}
+.lib-link:hover { background: #f3f3f6; }
+.dlg-label { display: block; font-size: 13px; color: var(--muted); margin-top: 10px; }
+.dlg-label input { margin-top: 4px; }
+.dlg-help { font-size: 13px; color: #4a4a4f; background: #f6f6f8; border-radius: 10px; padding: 8px 12px; margin-bottom: 4px; }
+.dlg-help p { margin: 4px 0; font-size: 13px; }
+
+/* The laptop's copy only shows the notes. */
+body.viewer #tools, body.viewer #tool-options, body.viewer .tb-center .sep,
+body.viewer #btn-undo, body.viewer #btn-redo, body.viewer #btn-page, body.viewer #btn-finger,
+body.viewer .lib-import, body.viewer .lib-more, body.viewer .card-more, body.viewer .nav-more,
+body.viewer .nav-add, body.viewer .drawer-import { display: none !important; }

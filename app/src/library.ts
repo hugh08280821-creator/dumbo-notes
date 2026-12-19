@@ -5,17 +5,21 @@
 //   ink:<fp>     → handwriting, keyed by the PDF's fingerprint (see doc.ts)
 import { Doc, renderRegion } from './doc';
 import { newId } from './ink';
+import { VIEWER } from './mode';
 import { kvDel, kvGet, kvSet } from './store';
 import { askText, confirmBox, openMenu, type MenuItem } from './ui';
 
+// `u` = when the record last changed (for sync: the newer change wins).
 export interface Semester {
   id: string;
   name: string;
+  u?: number;
 }
 export interface Course {
   id: string;
   semesterId: string;
   name: string;
+  u?: number;
 }
 export interface Item {
   id: string;
@@ -26,15 +30,30 @@ export interface Item {
   added: number;
   opened: number;
   thumbAt: number;
+  u?: number;
 }
-interface Library {
+export interface Library {
   v: 1;
   semesters: Semester[];
   courses: Course[];
   items: Item[];
+  deleted?: Record<string, number>; // id → when it was deleted (so sync doesn't bring it back)
 }
 
 export const lib: Library = { v: 1, semesters: [], courses: [], items: [] };
+
+/** Mark a record changed now. */
+export const touch = <T extends { u?: number }>(r: T) => ((r.u = Date.now()), r);
+function forget(...ids: string[]) {
+  lib.deleted ??= {};
+  for (const id of ids) lib.deleted[id] = Date.now();
+}
+
+/** Remove a document's files from this device (its handwriting only if no other entry uses the same PDF). */
+export async function dropItemData(item: Item) {
+  await Promise.all([kvDel('pdf:' + item.id), kvDel('thumb:' + item.id)]);
+  if (!lib.items.some((i) => i.fp === item.fp && i.id !== item.id)) await kvDel('ink:' + item.fp);
+}
 
 export async function loadLibrary(): Promise<boolean> {
   const saved = await kvGet<Library>('library');
@@ -68,7 +87,7 @@ export function semesterName(d = new Date()): string {
 }
 
 export function addSemester(name: string): Semester {
-  const s = { id: newId(), name };
+  const s: Semester = { id: newId(), name, u: Date.now() };
   lib.semesters.push(s);
   return s;
 }
@@ -81,7 +100,7 @@ export async function importPdf(data: ArrayBuffer, name: string, courseId: strin
     const fp = doc.pdf.fingerprints[0] ?? id;
     const existing = lib.items.find((i) => i.fp === fp);
     if (existing) return { item: existing, dup: true };
-    const item: Item = { id, name, courseId, fp, pages: doc.pages.length, added: Date.now(), opened: 0, thumbAt: 0 };
+    const item: Item = { id, name, courseId, fp, pages: doc.pages.length, added: Date.now(), opened: 0, thumbAt: 0, u: Date.now() };
     await kvSet('pdf:' + item.id, new Blob([data], { type: 'application/pdf' }));
     try {
       await kvSet('thumb:' + id, await renderRegion(doc, 0, [0, 0, 1, 1], 420, 'image/jpeg', 0.85));
@@ -92,6 +111,18 @@ export async function importPdf(data: ArrayBuffer, name: string, courseId: strin
     lib.items.push(item);
     await saveLibrary();
     return { item, dup: false };
+  } finally {
+    await doc.close();
+  }
+}
+
+/** First-page thumbnail (with handwriting) made from what is stored on this device. */
+export async function rebuildThumb(item: Item) {
+  const data = await itemPdf(item.id);
+  if (!data) return;
+  const doc = await Doc.open(item.id, item.name, data);
+  try {
+    await setThumb(item, await renderRegion(doc, 0, [0, 0, 1, 1], 420, 'image/jpeg', 0.85));
   } finally {
     await doc.close();
   }
@@ -140,12 +171,14 @@ root.innerHTML = `
   <aside class="lib-side">
     <div class="lib-brand">Dumbo Notes</div>
     <nav class="lib-nav"></nav>
+    <button class="lib-link" title="노트북 연결"></button>
   </aside>
   <div class="lib-main">
     <header class="lib-head">
       <button class="tb-btn text lib-cancel">취소</button>
       <div class="lib-titles"><h1 class="lib-title"></h1><div class="lib-sub"></div></div>
       <button class="tb-btn icon lib-more" title="과목 관리">⋯</button>
+      <button class="tb-btn text lib-sync" title="노트북과 동기화"><span class="sync-ico"></span><span class="sync-label">동기화</span></button>
       <button class="tb-btn text lib-import">PDF 가져오기</button>
     </header>
     <div class="lib-grid"></div>
@@ -173,6 +206,17 @@ fileInput.onchange = () => {
   if (files.length) importTo?.(files, currentCourseId());
 };
 q<HTMLButtonElement>('.lib-cancel').onclick = () => opts?.onCancel?.();
+
+// ---------- sync button (the work is in sync.ts) ----------
+export const syncHooks = { sync: () => {}, settings: () => {} };
+q<HTMLButtonElement>('.lib-sync').onclick = () => syncHooks.sync();
+q<HTMLButtonElement>('.lib-link').onclick = () => syncHooks.settings();
+export function setSyncStatus(busy: boolean, link: string) {
+  root.classList.toggle('syncing', busy);
+  q<HTMLSpanElement>('.sync-label').textContent = busy ? '동기화 중…' : '동기화';
+  q<HTMLButtonElement>('.lib-sync').disabled = busy;
+  q<HTMLButtonElement>('.lib-link').textContent = link;
+}
 
 export function mountLibrary(parent: HTMLElement) {
   parent.append(root, drawer);
@@ -337,6 +381,7 @@ function itemMenu(anchor: Element, item: Item) {
         const name = await askText('이름 바꾸기', item.name, '바꾸기');
         if (!name) return;
         item.name = name;
+        touch(item);
         await saveLibrary();
         render();
       },
@@ -346,11 +391,17 @@ function itemMenu(anchor: Element, item: Item) {
       label: '삭제',
       danger: true,
       fn: async () => {
-        const ok = await confirmBox(`‘${item.name}’ 삭제`, 'PDF와 필기가 이 기기에서 지워지고 되돌릴 수 없어요.', '삭제', true);
+        const ok = await confirmBox(
+          `‘${item.name}’ 삭제`,
+          'PDF와 필기가 이 기기에서 지워지고 되돌릴 수 없어요. 노트북에 동기화된 파일은 노트북에 그대로 남아요.',
+          '삭제',
+          true,
+        );
         if (!ok) return;
         lib.items = lib.items.filter((i) => i !== item);
+        forget(item.id);
         await saveLibrary();
-        await Promise.all([kvDel('pdf:' + item.id), kvDel('thumb:' + item.id), kvDel('ink:' + item.fp)]);
+        await dropItemData(item);
         render();
       },
     },
@@ -371,6 +422,7 @@ function moveMenu(anchor: Element, item: Item) {
 
 async function moveTo(item: Item, courseId: string | null) {
   item.courseId = courseId;
+  touch(item);
   await saveLibrary();
   refreshLibrary();
 }
@@ -378,7 +430,7 @@ async function moveTo(item: Item, courseId: string | null) {
 async function addCourse(s: Semester) {
   const name = await askText(`${s.name}에 과목 추가`, '', '추가');
   if (!name) return;
-  const c = { id: newId(), semesterId: s.id, name };
+  const c: Course = { id: newId(), semesterId: s.id, name, u: Date.now() };
   lib.courses.push(c);
   await saveLibrary();
   setSel({ kind: 'course', id: c.id });
@@ -393,6 +445,7 @@ function semesterMenu(anchor: Element, s: Semester) {
         const name = await askText('학기 이름', s.name, '바꾸기');
         if (!name) return;
         s.name = name;
+        touch(s);
         await saveLibrary();
         render();
       },
@@ -410,7 +463,8 @@ function semesterMenu(anchor: Element, s: Semester) {
         );
         if (!ok) return;
         const ids = new Set(courses.map((c) => c.id));
-        for (const i of lib.items) if (i.courseId && ids.has(i.courseId)) i.courseId = null;
+        for (const i of lib.items) if (i.courseId && ids.has(i.courseId)) touch(Object.assign(i, { courseId: null }));
+        forget(s.id, ...ids);
         lib.courses = lib.courses.filter((c) => !ids.has(c.id));
         lib.semesters = lib.semesters.filter((x) => x !== s);
         await saveLibrary();
@@ -427,6 +481,7 @@ function courseMenu(anchor: Element, c: Course) {
       label: `${s.name}(으)로 옮기기`,
       fn: async () => {
         c.semesterId = s.id;
+        touch(c);
         await saveLibrary();
         render();
       },
@@ -438,6 +493,7 @@ function courseMenu(anchor: Element, c: Course) {
         const name = await askText('과목 이름', c.name, '바꾸기');
         if (!name) return;
         c.name = name;
+        touch(c);
         await saveLibrary();
         render();
       },
@@ -450,8 +506,9 @@ function courseMenu(anchor: Element, c: Course) {
         const n = lib.items.filter((i) => i.courseId === c.id).length;
         const ok = await confirmBox(`‘${c.name}’ 삭제`, n ? `안에 있던 자료 ${n}개는 미분류로 옮겨져요.` : '빈 과목을 지워요.', '삭제', true);
         if (!ok) return;
-        for (const i of lib.items) if (i.courseId === c.id) i.courseId = null;
+        for (const i of lib.items) if (i.courseId === c.id) touch(Object.assign(i, { courseId: null }));
         lib.courses = lib.courses.filter((x) => x !== c);
+        forget(c.id);
         await saveLibrary();
         setSel({ kind: 'recent' });
       },
@@ -616,14 +673,17 @@ function drawerRow(item: Item, isOpen: boolean, showPath: boolean) {
   more.onclick = () => {
     const o = dOpts;
     if (!o) return;
+    const beside = { label: o.split() ? '반대쪽에 열기' : '나란히 열기', fn: () => o.onBeside(item) };
+    if (VIEWER) return openMenu(more, [beside]);
     openMenu(more, [
-      { label: o.split() ? '반대쪽에 열기' : '나란히 열기', fn: () => o.onBeside(item) },
+      beside,
       {
         label: '이름 바꾸기',
         fn: async () => {
           const n = await askText('이름 바꾸기', item.name, '바꾸기');
           if (!n) return;
           item.name = n;
+          touch(item);
           await saveLibrary();
           o.onChanged();
           renderDrawer();

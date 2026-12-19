@@ -1,0 +1,349 @@
+// Dumbo Notes laptop server.
+//   http://<laptop>:8764   setup page (certificate for the iPad), laptop viewer (/dumbo-notes/)
+//   https://<laptop>:8765  sync API, used by the iPad/iPhone app over home Wi-Fi
+// Run:  node main.ts                 (normally started hidden at Windows sign-in)
+//       node main.ts --root <folder>  change where lecture folders live (moves existing files)
+import { timingSafeEqual } from 'node:crypto';
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ensureCerts, type ServerCert } from './certs.ts';
+import { lanAddresses, loadConfig, log, saveConfig } from './config.ts';
+import type { InkDoc } from './flatten.ts';
+import { Store, type Lib } from './store.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const APP_DIST = path.join(HERE, '..', 'app', 'dist');
+const MAX_BODY = 400 * 1024 * 1024;
+
+const config = loadConfig();
+const store = new Store(config.root);
+
+// ---------- command line ----------
+const argRoot = process.argv.indexOf('--root');
+if (argRoot > 0) {
+  const to = path.resolve(process.argv[argRoot + 1] ?? '');
+  await store.load();
+  await store.moveRoot(to);
+  config.root = to;
+  saveConfig(config);
+  console.log('데이터 폴더를 바꿨어요:', to);
+  process.exit(0);
+}
+
+await store.load();
+
+// ---------- PDF facts (same fingerprint as pdf.js in the app) ----------
+const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+async function pdfInfo(file: string) {
+  const task = pdfjs.getDocument({ data: new Uint8Array(await fs.readFile(file)), verbosity: 0 });
+  try {
+    const doc = await task.promise;
+    return { fp: doc.fingerprints[0] ?? file, pages: doc.numPages };
+  } finally {
+    await task.destroy();
+  }
+}
+
+// ---------- helpers ----------
+type Access = 'rw' | 'ro' | null;
+const failures = new Map<string, { n: number; at: number }>();
+
+function isLocal(req: http.IncomingMessage) {
+  const a = req.socket.remoteAddress ?? '';
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+
+/** Opened on this laptop as localhost itself (not a web page that points some other name at us). */
+function isLocalPage(req: http.IncomingMessage) {
+  return isLocal(req) && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.host ?? '');
+}
+
+function access(req: http.IncomingMessage, secure: boolean): Access {
+  const auth = req.headers.authorization ?? '';
+  const given = Buffer.from(auth.replace(/^Bearer\s+/i, '').trim().toUpperCase());
+  const want = Buffer.from(config.code);
+  if (given.length === want.length && timingSafeEqual(given, want)) return 'rw';
+  // The laptop's own viewer: same machine, plain http, our own page.
+  const origin = req.headers.origin;
+  if (!secure && isLocalPage(req) && (!origin || origin === `http://${req.headers.host}`)) return 'ro';
+  return null;
+}
+
+function cors(req: http.IncomingMessage, res: http.ServerResponse) {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+}
+
+function send(res: http.ServerResponse, status: number, body: unknown, type = 'application/json; charset=utf-8') {
+  const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  res.end(data);
+}
+
+async function body(req: http.IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let n = 0;
+  for await (const c of req) {
+    n += (c as Buffer).length;
+    if (n > MAX_BODY) throw new Error('too large');
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sendFile(res: http.ServerResponse, file: string, type: string) {
+  const st = statSync(file);
+  res.writeHead(200, { 'Content-Type': type, 'Content-Length': st.size, 'Cache-Control': 'no-store' });
+  createReadStream(file).pipe(res);
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.wasm': 'application/wasm',
+  '.bcmap': 'application/octet-stream',
+  '.pfb': 'application/octet-stream',
+  '.ttf': 'font/ttf',
+  '.icc': 'application/octet-stream',
+};
+
+// ---------- pages ----------
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+
+function page(title: string, inner: string) {
+  return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)}</title><style>
+body{font:15px/1.6 -apple-system,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;color:#1c1c1e;background:#f6f6f8;margin:0}
+main{max-width:640px;margin:0 auto;padding:28px 20px 60px}h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px}
+.card{background:#fff;border-radius:14px;padding:16px 18px;margin:12px 0;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.muted{color:#6b6b72;font-size:13px}.code{font:700 26px/1.2 ui-monospace,Consolas,monospace;letter-spacing:2px}
+.addr{font:600 16px ui-monospace,Consolas,monospace;word-break:break-all}a.btn{display:inline-block;background:#2f5fd0;color:#fff;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;margin:6px 0}
+ol{padding-left:22px}li{margin:6px 0}code{background:#f0f0f3;padding:1px 5px;border-radius:5px}.ok{color:#1f8a4c;font-weight:700}
+</style></head><body><main>${inner}</main></body></html>`;
+}
+
+function syncAddresses(host?: string) {
+  const ips = lanAddresses();
+  const list = ips.map((ip) => `https://${ip}:${config.httpsPort}`);
+  list.push(`https://${os.hostname().toLowerCase()}.local:${config.httpsPort}`); // still found when the IP changes
+  if (host && !ips.includes(host) && host !== 'localhost' && host !== '127.0.0.1') list.unshift(`https://${host}:${config.httpsPort}`);
+  return list;
+}
+
+function setupPage(req: http.IncomingMessage) {
+  const host = (req.headers.host ?? '').replace(/:\d+$/, '');
+  const addrs = syncAddresses(host);
+  const s = store.summary();
+  const last = store.st.lastSync;
+  if (isLocalPage(req)) {
+    return page(
+      'Dumbo Notes 노트북 서버',
+      `<h1>Dumbo Notes 노트북 서버</h1><div class="muted">켜져 있어요 · ${esc(os.hostname())}</div>
+<div class="card">강의 ${s.lib.items.length}개 · 학기 ${s.lib.semesters.length}개<br>
+<span class="muted">데이터 폴더</span> <code>${esc(store.root)}</code><br>
+<span class="muted">마지막 동기화</span> ${last ? esc(new Date(last.at).toLocaleString('ko-KR')) + ' · ' + esc(last.device) : '아직 없음'}</div>
+<a class="btn" href="/dumbo-notes/">노트북에서 필기 보기</a>
+<h2>아이패드 · 아이폰 연결 (처음 한 번)</h2>
+<div class="card"><ol>
+<li>아이패드 <b>Safari</b>에서 아래 주소를 열고, 안내대로 인증서를 설치하고 신뢰로 켜요.<br><span class="addr">${lanAddresses().map((ip) => `http://${ip}:${config.httpPort}`).join('<br>')}</span></li>
+<li>Dumbo Notes 앱 → 서재 → <b>동기화</b> → 아래 주소와 연결 코드를 넣어요.<br>
+<span class="muted">노트북 주소</span><br><span class="addr">${addrs.map(esc).join('<br>') || '(와이파이에 연결되어 있지 않아요)'}</span><br>
+<span class="muted">연결 코드</span><br><span class="code">${esc(config.code)}</span></li>
+</ol><div class="muted">아이패드와 노트북이 같은 와이파이에 있어야 해요. 연결 코드는 이 노트북 화면에서만 보여요.</div></div>`,
+    );
+  }
+  return page(
+    'Dumbo Notes 연결',
+    `<h1>Dumbo Notes 연결</h1><div class="muted">노트북: ${esc(os.hostname())}</div>
+<h2>1. 인증서 설치</h2><div class="card">
+<a class="btn" href="/ca.crt">인증서 받기</a>
+<ol><li>「허용」을 누르면 프로파일이 다운로드돼요.</li>
+<li><b>설정</b> 앱 → <b>일반 → VPN 및 기기 관리</b> → ‘Dumbo Notes (${esc(os.hostname())})’ → <b>설치</b></li>
+<li><b>설정 → 일반 → 정보 → 인증서 신뢰 설정</b> → ‘Dumbo Notes (${esc(os.hostname())})’ 를 <b>켜기</b></li></ol></div>
+<h2>2. 확인</h2><div class="card">아래를 눌러 “연결 OK”가 나오면 성공이에요.<br>
+${addrs.map((a) => `<a class="btn" href="${esc(a)}/">${esc(a)}</a>`).join('<br>')}</div>
+<h2>3. 앱에서 연결</h2><div class="card">Dumbo Notes 앱 → 서재 → <b>동기화</b> → 노트북 주소 <span class="addr">${esc(addrs[0] ?? '')}</span> 와
+노트북 화면(<code>http://localhost:${config.httpPort}</code>)에 보이는 연결 코드를 넣어요.</div>`,
+  );
+}
+
+// ---------- API ----------
+async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL, acc: Exclude<Access, null>) {
+  const m = url.pathname.match(/^\/api\/(\w+)(?:\/([^/]+))?$/);
+  if (!m) return send(res, 404, { error: 'not found' });
+  const [, what, rawId] = m;
+  const id = rawId ? decodeURIComponent(rawId) : '';
+  const method = req.method ?? 'GET';
+
+  if (what === 'hello' && method === 'GET') {
+    return send(res, 200, { ok: true, name: os.hostname(), addresses: syncAddresses(), readonly: acc === 'ro' });
+  }
+
+  if (what === 'sync' && method === 'POST') {
+    const b = JSON.parse((await body(req)).toString('utf8') || '{}') as { device?: string; lib?: Partial<Lib> };
+    const out = await store.run(async () => {
+      await store.scan(pdfInfo);
+      if (acc === 'rw' && b.lib) store.merge(b.lib);
+      await store.arrange();
+      if (acc === 'rw') store.st.lastSync = { at: Date.now(), device: String(b.device ?? '기기').slice(0, 60) };
+      await store.finish();
+      return { ...store.summary(), imgs: await store.imageKeys(), now: Date.now() };
+    });
+    return send(res, 200, out);
+  }
+
+  if (what === 'pdf') {
+    const item = store.item(id);
+    if (!item) return send(res, 404, { error: 'no such lecture' });
+    if (method === 'GET') {
+      const p = store.pdfPath(id);
+      return p ? sendFile(res, p, 'application/pdf') : send(res, 404, { error: 'no pdf' });
+    }
+    if (method === 'PUT' && acc === 'rw') {
+      const data = await body(req);
+      await store.run(async () => {
+        await store.putPdf(item, new Uint8Array(data));
+        await store.finish();
+      });
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  if (what === 'ink') {
+    const item = store.itemByFp(id);
+    if (!item) return send(res, 404, { error: 'no such lecture' });
+    if (method === 'GET') {
+      const p = store.inkPath(item);
+      return p ? sendFile(res, p, 'application/json') : send(res, 404, { error: 'no ink' });
+    }
+    if (method === 'PUT' && acc === 'rw') {
+      const doc = JSON.parse((await body(req)).toString('utf8')) as InkDoc;
+      if (!doc || typeof doc.pages !== 'object') return send(res, 400, { error: 'bad ink' });
+      await store.run(async () => {
+        await store.putInk(item, doc);
+        await store.finish();
+      });
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  if (what === 'img') {
+    const p = store.imgPath(id);
+    if (!p) return send(res, 400, { error: 'bad key' });
+    if (method === 'GET') return existsSync(p) ? sendFile(res, p, 'application/octet-stream') : send(res, 404, { error: 'no image' });
+    if (method === 'PUT' && acc === 'rw') {
+      const data = await body(req);
+      await fs.writeFile(p + '.tmp', data);
+      await fs.rename(p + '.tmp', p);
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  return send(res, acc === 'ro' && method === 'PUT' ? 403 : 405, { error: 'not allowed' });
+}
+
+function handler(secure: boolean, certs: () => ServerCert) {
+  return async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://x');
+      const p = url.pathname;
+      // Other web pages may call the API (with the code), never read the other pages.
+      if (p.startsWith('/api/')) cors(req, res);
+      if (req.method === 'OPTIONS') return send(res, 204, '');
+
+      if (p.startsWith('/api/')) {
+        const ip = req.socket.remoteAddress ?? '';
+        const f = failures.get(ip);
+        if (f && f.n >= 10 && Date.now() - f.at < 60_000) return send(res, 429, { error: 'too many tries' });
+        const acc = access(req, secure);
+        if (!acc) {
+          failures.set(ip, { n: (f && Date.now() - f.at < 60_000 ? f.n : 0) + 1, at: Date.now() });
+          return send(res, 401, { error: 'wrong code' });
+        }
+        return await api(req, res, url, acc);
+      }
+      if (p === '/ca.crt') {
+        res.writeHead(200, {
+          'Content-Type': 'application/x-x509-ca-cert',
+          'Content-Disposition': `attachment; filename="dumbo-notes-${os.hostname()}.crt"`,
+        });
+        return res.end(certs().caPem);
+      }
+      if (p === '/' && secure) {
+        return send(res, 200, page('연결 OK', `<h1 class="ok">연결 OK</h1><p>인증서가 신뢰되어 있어요. 이제 Dumbo Notes 앱에서 동기화할 수 있어요.</p>`), MIME['.html']);
+      }
+      if (p === '/') return send(res, 200, setupPage(req), MIME['.html']);
+      if (p === '/dumbo-notes') {
+        res.writeHead(302, { Location: '/dumbo-notes/' });
+        return res.end();
+      }
+      if (p.startsWith('/dumbo-notes/') && !secure) {
+        const rel = decodeURIComponent(p.slice('/dumbo-notes/'.length)) || 'index.html';
+        const file = path.join(APP_DIST, rel);
+        if (!file.startsWith(APP_DIST) || !existsSync(file) || !statSync(file).isFile()) {
+          return send(res, 404, existsSync(APP_DIST) ? 'not found' : '앱이 아직 빌드되지 않았어요 (app 폴더에서 npm run build)', 'text/plain; charset=utf-8');
+        }
+        return sendFile(res, file, MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream');
+      }
+      send(res, 404, 'not found', 'text/plain; charset=utf-8');
+    } catch (e) {
+      log('요청 처리 실패', req.method, req.url, e);
+      if (!res.headersSent) send(res, 500, { error: (e as Error).message });
+      else res.end();
+    }
+  };
+}
+
+// ---------- start ----------
+let certs = ensureCerts(lanAddresses());
+const httpsServer = https.createServer({ key: certs.key, cert: certs.cert }, handler(true, () => certs));
+const httpServer = http.createServer(handler(false, () => certs));
+
+// The laptop's address changes now and then (another Wi-Fi, router restart): re-make the certificate.
+setInterval(() => {
+  const next = ensureCerts(lanAddresses());
+  if (next.cert !== certs.cert) {
+    certs = next;
+    httpsServer.setSecureContext({ key: certs.key, cert: certs.cert });
+    log('주소가 바뀌어 인증서를 새로 만들었어요');
+  }
+}, 60_000);
+
+const listen = (srv: http.Server, port: number, what: string) =>
+  new Promise<void>((resolve) => {
+    srv.once('error', (e: NodeJS.ErrnoException) => {
+      if (e.code === 'EADDRINUSE') {
+        log(`${port}번 포트를 이미 쓰고 있어요. 서버가 벌써 켜져 있는 것 같아요.`);
+        process.exit(0);
+      }
+      throw e;
+    });
+    srv.listen(port, '0.0.0.0', () => {
+      log(`${what}: ${port}`);
+      resolve();
+    });
+  });
+
+await listen(httpServer, config.httpPort, '연결 안내·노트북 보기 (http)');
+await listen(httpsServer, config.httpsPort, '동기화 (https)');
+log('데이터 폴더:', store.root);
+log(`노트북에서 열기: http://localhost:${config.httpPort}`);
