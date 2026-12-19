@@ -3,13 +3,14 @@
 //   ~/.dumbo-notes/state.json   library + which file belongs to which lecture
 //   ~/.dumbo-notes/img/         pictures placed on pages
 //   ~/.dumbo-notes/certs/       the laptop's own certificate authority + server certificate
-// The lecture files themselves live under `root`: <root>\<학기>\<과목>\필기\<강의>.pdf
+// The lecture files themselves live under `root`: <root>\<학기>\<과목>\<N주차>\<강의>.pdf
+// (DUMBO_HOME points somewhere else, for trying things out without touching the real setup.)
 import { randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const HOME = path.join(os.homedir(), '.dumbo-notes');
+export const HOME = process.env.DUMBO_HOME || path.join(os.homedir(), '.dumbo-notes');
 export const IMG_DIR = path.join(HOME, 'img');
 export const CERT_DIR = path.join(HOME, 'certs');
 export const STATE_FILE = path.join(HOME, 'state.json');

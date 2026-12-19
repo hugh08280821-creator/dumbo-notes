@@ -244,7 +244,7 @@ function libForSync() {
   return {
     semesters: lib.semesters,
     courses: lib.courses,
-    items: lib.items.map(({ id, name, courseId, fp, pages, added, u }) => ({ id, name, courseId, fp, pages, added, u })),
+    items: lib.items.map(({ id, name, courseId, fp, pages, added, week, u }) => ({ id, name, courseId, fp, pages, added, week, u })),
     deleted: lib.deleted ?? {},
   };
 }

@@ -878,3 +878,5 @@ body.viewer #tools, body.viewer #tool-options, body.viewer .tb-center .sep,
 body.viewer #btn-undo, body.viewer #btn-redo, body.viewer #btn-page, body.viewer #btn-finger,
 body.viewer .lib-import, body.viewer .lib-more, body.viewer .card-more, body.viewer .nav-more,
 body.viewer .nav-add, body.viewer .drawer-import { display: none !important; }
+.lib-week { grid-column: 1 / -1; font-weight: 700; font-size: 14px; color: #4a4a4f; padding: 10px 2px 0; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
+.lib-week:first-child { padding-top: 0; }

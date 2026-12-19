@@ -8,11 +8,13 @@ import { newId } from './ink';
 import { VIEWER } from './mode';
 import { kvDel, kvGet, kvSet } from './store';
 import { askText, confirmBox, openMenu, type MenuItem } from './ui';
+import { byWeek, defaultStart, weekName, weekNo } from './weeks';
 
 // `u` = when the record last changed (for sync: the newer change wins).
 export interface Semester {
   id: string;
   name: string;
+  start?: string; // 개강일 YYYY-MM-DD, for week numbers
   u?: number;
 }
 export interface Course {
@@ -30,6 +32,7 @@ export interface Item {
   added: number;
   opened: number;
   thumbAt: number;
+  week?: string; // "3주차": the week folder on the laptop
   u?: number;
 }
 export interface Library {
@@ -74,7 +77,20 @@ export const semesterById = (id: string) => lib.semesters.find((s) => s.id === i
 export function itemPath(item: Item): string {
   const c = courseById(item.courseId);
   if (!c) return '미분류';
-  return `${semesterById(c.semesterId)?.name ?? ''} › ${c.name}`;
+  return `${semesterById(c.semesterId)?.name ?? ''} › ${c.name} › ${itemWeek(item)}`;
+}
+
+/** The week a lecture belongs to: chosen, else from the day it was added (same rule as the laptop). */
+export function itemWeek(item: Item): string {
+  if (item.week) return item.week;
+  const c = courseById(item.courseId);
+  return weekName(weekNo(item.added, c ? semesterById(c.semesterId)?.start : undefined));
+}
+
+/** Week for something added to a course now. */
+function weekNow(courseId: string | null): string | undefined {
+  const c = courseById(courseId);
+  return c ? weekName(weekNo(Date.now(), semesterById(c.semesterId)?.start)) : undefined;
 }
 
 /** "2026-2학기" style name for the semester a date falls in (Korean calendar). */
@@ -100,7 +116,9 @@ export async function importPdf(data: ArrayBuffer, name: string, courseId: strin
     const fp = doc.pdf.fingerprints[0] ?? id;
     const existing = lib.items.find((i) => i.fp === fp);
     if (existing) return { item: existing, dup: true };
-    const item: Item = { id, name, courseId, fp, pages: doc.pages.length, added: Date.now(), opened: 0, thumbAt: 0, u: Date.now() };
+    const item: Item = {
+      id, name, courseId, fp, pages: doc.pages.length, added: Date.now(), opened: 0, thumbAt: 0, week: weekNow(courseId), u: Date.now(),
+    };
     await kvSet('pdf:' + item.id, new Blob([data], { type: 'application/pdf' }));
     try {
       await kvSet('thumb:' + id, await renderRegion(doc, 0, [0, 0, 1, 1], 420, 'image/jpeg', 0.85));
@@ -335,6 +353,18 @@ function render() {
     grid.append(e);
     return;
   }
+  if (sel.kind === 'course') {
+    // Grouped by week, like the week folders on the laptop.
+    const weeks = [...new Set(items.map(itemWeek))].sort(byWeek);
+    for (const w of weeks) {
+      const h = document.createElement('div');
+      h.className = 'lib-week';
+      h.textContent = w;
+      grid.append(h);
+      for (const item of items.filter((i) => itemWeek(i) === w)) grid.append(card(item, false));
+    }
+    return;
+  }
   for (const item of items) grid.append(card(item, sel.kind === 'recent'));
 }
 
@@ -387,6 +417,7 @@ function itemMenu(anchor: Element, item: Item) {
       },
     },
     { label: '다른 과목으로 옮기기', fn: () => moveMenu(anchor, item) },
+    ...(courseById(item.courseId) ? [{ label: `주차 바꾸기 (지금 ${itemWeek(item)})`, fn: () => weekMenu(anchor, item) }] : []),
     {
       label: '삭제',
       danger: true,
@@ -408,6 +439,31 @@ function itemMenu(anchor: Element, item: Item) {
   ]);
 }
 
+function weekMenu(anchor: Element, item: Item) {
+  const used = lib.items.filter((i) => i.courseId === item.courseId).map(itemWeek);
+  const weeks = [...new Set([...used, ...Array.from({ length: 16 }, (_, i) => weekName(i + 1))])].sort(byWeek);
+  const set = async (w: string) => {
+    item.week = w;
+    touch(item);
+    await saveLibrary();
+    refreshLibrary();
+  };
+  openMenu(
+    anchor,
+    [
+      ...weeks.filter((w) => w !== itemWeek(item)).map((w) => ({ label: w, fn: () => set(w) })),
+      {
+        label: '직접 입력…',
+        fn: async () => {
+          const w = await askText('주차 (폴더 이름)', itemWeek(item), '바꾸기', { placeholder: '예: 3주차, 중간고사 정리' });
+          if (w) set(w);
+        },
+      },
+    ],
+    `‘${item.name}’ 주차`,
+  );
+}
+
 function moveMenu(anchor: Element, item: Item) {
   const targets: MenuItem[] = [];
   if (item.courseId) targets.push({ label: '미분류', fn: () => moveTo(item, null) });
@@ -422,6 +478,7 @@ function moveMenu(anchor: Element, item: Item) {
 
 async function moveTo(item: Item, courseId: string | null) {
   item.courseId = courseId;
+  if (!item.week) item.week = weekNow(courseId);
   touch(item);
   await saveLibrary();
   refreshLibrary();
@@ -439,6 +496,18 @@ async function addCourse(s: Semester) {
 function semesterMenu(anchor: Element, s: Semester) {
   openMenu(anchor, [
     { label: '과목 추가', fn: () => addCourse(s) },
+    {
+      label: `개강일 ${s.start ?? '(자동: ' + defaultStart(Date.now()) + ')'}`,
+      fn: async () => {
+        const v = await askText('개강일 (주차 계산 기준)', s.start ?? defaultStart(Date.now()), '저장', { placeholder: 'YYYY-MM-DD' });
+        if (!v) return;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return void confirmBox('날짜 형식', '2027-03-02 처럼 써 주세요.', '확인');
+        s.start = v;
+        touch(s);
+        await saveLibrary();
+        render();
+      },
+    },
     {
       label: '학기 이름 바꾸기',
       fn: async () => {
@@ -659,7 +728,8 @@ function drawerRow(item: Item, isOpen: boolean, showPath: boolean) {
   name.textContent = item.name;
   const meta = document.createElement('div');
   meta.className = 'drow-meta';
-  meta.textContent = (isOpen ? '열려 있음 · ' : '') + `${item.pages}쪽` + (showPath ? ` · ${itemPath(item)}` : '');
+  meta.textContent =
+    (isOpen ? '열려 있음 · ' : '') + `${item.pages}쪽` + (showPath ? ` · ${itemPath(item)}` : courseById(item.courseId) ? ` · ${itemWeek(item)}` : '');
   text.append(name, meta);
   btn.append(thumb, text);
   btn.onclick = () => {

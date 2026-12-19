@@ -1,11 +1,13 @@
 // The laptop's copy of the library and the lecture files.
 //
-// Folders under the root (one per semester and course, like the library):
-//   <root>\<학기>\<과목>\필기\<강의>.pdf          the lecture (a PDF put here shows up on the iPad)
-//   <root>\<학기>\<과목>\필기\<강의>.dumbo.json   its handwriting, as the app saves it
-//   <root>\<학기>\<과목>\필기\<강의> (필기).pdf   the PDF with the handwriting drawn in
-//   <root>\미분류\…                               lectures not in a course
-// Other files in the course folders (slides, homework…) are never touched.
+// Folders under the root (one per semester and course, like the library; a course folder is
+// also a study-os course folder, whose sub-folders are weeks):
+//   <root>\<학기>\<과목>\<N주차>\<강의>.pdf                  the lecture
+//   <root>\<학기>\<과목>\<N주차>\<강의> (필기).pdf           the PDF with the handwriting drawn in
+//   <root>\<학기>\<과목>\<N주차>\.dumbo\<강의>.dumbo.json   its handwriting, as the app saves it
+//   <root>\미분류\…                                         lectures not in a course
+// Slide decks put in a week folder go to the iPad by themselves; other PDFs (homework, past
+// exams…) only when picked on the laptop page. Files are only moved when they are lectures.
 //
 // Sync is record by record, the newer change wins (`u` = last change time). Deleting a
 // lecture on the iPad keeps its files here; it is only not offered to the iPad again
@@ -16,10 +18,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { IMG_DIR, log, STATE_FILE } from './config.ts';
 import { flatten, hasInk, type InkDoc } from './flatten.ts';
+import { weekName, weekNo } from '../app/src/weeks.ts';
 
 export interface Semester {
   id: string;
   name: string;
+  start?: string; // first day of classes, YYYY-MM-DD (for week numbers)
   u?: number;
 }
 export interface Course {
@@ -35,6 +39,7 @@ export interface Item {
   fp: string;
   pages: number;
   added: number;
+  week?: string; // week folder, e.g. "3주차"
   u?: number;
 }
 export interface Lib {
@@ -56,18 +61,31 @@ interface State {
   lib: Lib;
   files: Record<string, FileEntry>;
   dirs: Record<string, string>; // semester/course id → its folder (relative)
-  fpCache: Record<string, { size: number; mtime: number; fp: string; pages: number }>;
+  fpCache: Record<string, { size: number; mtime: number; fp: string; pages: number; kind?: string }>;
+  picked?: Record<string, number>; // non-slide PDFs the student chose to send to the iPad
   lastSync?: { at: number; device: string };
 }
 
 const UNFILED = '미분류';
-const NOTES = '필기';
 const FLAT_SUFFIX = ' (필기).pdf';
 const INK_SUFFIX = '.dumbo.json';
+const INK_DIR = '.dumbo';
+// Not weeks: study-os's own folders and anything hidden.
+const NOT_WEEK = new Set(['study-app', 'node_modules', '__pycache__']);
+const isWeekDir = (name: string) => !NOT_WEEK.has(name) && !/^[._~]/.test(name);
+
+export interface Candidate {
+  rel: string;
+  kind: string;
+  sem: string;
+  course: string;
+  week: string;
+}
 
 export class Store {
   st: State = { v: 1, lib: { semesters: [], courses: [], items: [], deleted: {} }, files: {}, dirs: {}, fpCache: {} };
   private queue: Promise<unknown> = Promise.resolve();
+  others: Candidate[] = []; // PDFs in week folders that are not sent to the iPad (from the last scan)
   private flatTimers = new Map<string, NodeJS.Timeout>();
 
   root: string;
@@ -110,15 +128,22 @@ export class Store {
     const s = this.semester(c.semesterId);
     return s ? `${this.semDir(s)}/${safe(c.name)}` : null;
   }
+  /** Week folder of a lecture: the one chosen on the iPad, else from the day it was added. */
+  weekOf(item: Item) {
+    if (item.week) return item.week;
+    const c = this.course(item.courseId);
+    return weekName(weekNo(item.added, c ? this.semester(c.semesterId)?.start : undefined));
+  }
   /** Folder a lecture belongs in now. */
   private itemDir(item: Item) {
     const c = this.course(item.courseId);
     const cd = c && this.courseDir(c);
-    return cd ? `${cd}/${NOTES}` : UNFILED;
+    return cd ? `${cd}/${safe(this.weekOf(item))}` : UNFILED;
   }
   private sidecars(pdfRel: string) {
-    const base = pdfRel.replace(/\.pdf$/i, '');
-    return { ink: base + INK_SUFFIX, flat: base + FLAT_SUFFIX };
+    const dir = path.posix.dirname(pdfRel);
+    const base = path.posix.basename(pdfRel).replace(/\.pdf$/i, '');
+    return { ink: `${dir}/${INK_DIR}/${base}${INK_SUFFIX}`, flat: `${dir}/${base}${FLAT_SUFFIX}` };
   }
 
   // ---------- what the devices see ----------
@@ -153,9 +178,9 @@ export class Store {
       }
       return [...m.values()].filter((r) => !((L.deleted[r.id] ?? -1) >= (r.u ?? 0)));
     };
-    L.semesters = pick(L.semesters, remote.semesters, ({ id, name, u }) => ({ id, name, u }));
+    L.semesters = pick(L.semesters, remote.semesters, ({ id, name, start, u }) => ({ id, name, start, u }));
     L.courses = pick(L.courses, remote.courses, ({ id, semesterId, name, u }) => ({ id, semesterId, name, u }));
-    L.items = pick(L.items, remote.items, ({ id, name, courseId, fp, pages, added, u }) => ({ id, name, courseId, fp, pages, added, u }));
+    L.items = pick(L.items, remote.items, ({ id, name, courseId, fp, pages, added, week, u }) => ({ id, name, courseId, fp, pages, added, week, u }));
     // The same PDF added on both sides before a sync: keep one lecture.
     const byFp = new Map<string, Item>();
     const now = Date.now();
@@ -203,9 +228,21 @@ export class Store {
       const dest = this.freeName(dir, safe(it.name), it.id);
       try {
         await this.movePdf(it.id, dest);
+        await this.removeIfEmpty(path.posix.dirname(cur) + '/' + INK_DIR);
+        await this.removeIfEmpty(path.posix.dirname(cur));
       } catch (e) {
         log('파일을 못 옮겼어요', cur, e);
       }
+    }
+  }
+
+  /** A folder this server made and emptied (an old 필기 folder, a week folder left behind). */
+  private async removeIfEmpty(rel: string) {
+    if (!rel || rel === '.' || !rel.includes('/')) return;
+    try {
+      if ((await fs.readdir(this.abs(rel))).length === 0) await fs.rmdir(this.abs(rel));
+    } catch {
+      /* not there, or not empty */
     }
   }
 
@@ -228,6 +265,7 @@ export class Store {
     for (const k of ['ink', 'flat'] as const) {
       const src = fe[k] ?? from[k];
       if (existsSync(this.abs(src))) {
+        await fs.mkdir(path.dirname(this.abs(to[k])), { recursive: true });
         await fs.rename(this.abs(src), this.abs(to[k])).catch((e) => log('옮기지 못함', src, e));
         fe[k] = to[k];
       }
@@ -253,9 +291,12 @@ export class Store {
   }
 
   // ---------- PDFs put in the folders on the laptop ----------
-  /** Find PDFs in <학기>\<과목>\필기\ (and 미분류\) that the library doesn't know yet, or that moved. */
-  async scan(info: (abs: string) => Promise<{ fp: string; pages: number }>) {
-    const found: { rel: string; sem: string | null; course: string | null }[] = [];
+  /**
+   * Look through <학기>\<과목>\<주차>\ (and 미분류\) for PDFs the library doesn't know yet, or that
+   * moved. Slide decks become lectures by themselves; other PDFs only once picked.
+   */
+  async scan(info: (abs: string) => Promise<{ fp: string; pages: number; kind: string }>) {
+    const found: { rel: string; sem: string | null; course: string | null; week: string | null }[] = [];
     const list = async (rel: string) => {
       try {
         return await fs.readdir(this.abs(rel), { withFileTypes: true });
@@ -263,20 +304,24 @@ export class Store {
         return [];
       }
     };
-    const pdfsIn = async (dir: string, sem: string | null, course: string | null) => {
+    const pdfsIn = async (dir: string, sem: string | null, course: string | null, week: string | null) => {
       for (const f of await list(dir)) {
-        if (f.isFile() && /\.pdf$/i.test(f.name) && !f.name.endsWith(FLAT_SUFFIX)) found.push({ rel: `${dir}/${f.name}`, sem, course });
+        if (f.isFile() && /\.pdf$/i.test(f.name) && !f.name.endsWith(FLAT_SUFFIX) && !f.name.startsWith('~$')) {
+          found.push({ rel: `${dir}/${f.name}`, sem, course, week });
+        }
       }
     };
     for (const s of await list('')) {
-      if (!s.isDirectory() || s.name.startsWith('.') || s.name === 'node_modules') continue;
+      if (!s.isDirectory() || /^[._~]/.test(s.name) || s.name === 'node_modules') continue;
       if (s.name === UNFILED) {
-        await pdfsIn(UNFILED, null, null);
+        await pdfsIn(UNFILED, null, null, null);
         continue;
       }
       for (const c of await list(s.name)) {
-        if (!c.isDirectory() || c.name.startsWith('.')) continue;
-        if (existsSync(this.abs(`${s.name}/${c.name}/${NOTES}`))) await pdfsIn(`${s.name}/${c.name}/${NOTES}`, s.name, c.name);
+        if (!c.isDirectory() || /^[._~]/.test(c.name)) continue;
+        for (const w of await list(`${s.name}/${c.name}`)) {
+          if (w.isDirectory() && isWeekDir(w.name)) await pdfsIn(`${s.name}/${c.name}/${w.name}`, s.name, c.name, w.name);
+        }
       }
     }
     const tracked = new Set(
@@ -284,6 +329,8 @@ export class Store {
         .filter((fe) => !fe.gone)
         .map((fe) => fe.pdf),
     );
+    const picked = (this.st.picked ??= {});
+    const others: Candidate[] = [];
     let changed = false;
     for (const f of found) {
       if (tracked.has(f.rel)) continue;
@@ -295,7 +342,7 @@ export class Store {
         continue;
       }
       let meta = this.st.fpCache[f.rel];
-      if (!meta || meta.size !== st.size || meta.mtime !== st.mtimeMs) {
+      if (!meta || meta.size !== st.size || meta.mtime !== st.mtimeMs || !meta.kind) {
         try {
           meta = { size: st.size, mtime: st.mtimeMs, ...(await info(abs)) };
         } catch (e) {
@@ -305,7 +352,6 @@ export class Store {
         this.st.fpCache[f.rel] = meta;
       }
       const base = path.posix.basename(f.rel).replace(/\.pdf$/i, '');
-      const courseId = f.sem && f.course ? this.courseFor(f.sem, f.course) : null;
       const live = this.st.lib.items.find((i) => i.fp === meta.fp);
       const now = Date.now();
       if (live) {
@@ -318,21 +364,32 @@ export class Store {
           const nu = this.sidecars(f.rel);
           for (const k of ['ink', 'flat'] as const) {
             const src = fe[k] ?? old[k];
-            if (existsSync(this.abs(src)) && !existsSync(this.abs(nu[k]))) await fs.rename(this.abs(src), this.abs(nu[k])).catch(() => {});
+            if (existsSync(this.abs(src)) && !existsSync(this.abs(nu[k]))) {
+              await fs.mkdir(path.dirname(this.abs(nu[k])), { recursive: true });
+              await fs.rename(this.abs(src), this.abs(nu[k])).catch(() => {});
+            }
             if (existsSync(this.abs(nu[k]))) ent[k] = nu[k];
           }
         }
         ent.pdf = f.rel;
         delete ent.gone;
         this.st.files[live.id] = ent;
-        Object.assign(live, { name: base, courseId, u: now });
+        const courseId = f.sem && f.course ? this.courseFor(f.sem, f.course) : null;
+        Object.assign(live, { name: base, courseId, week: f.week ?? undefined, u: now });
         log('옮겨진 강의를 찾음', f.rel);
         changed = true;
         continue;
       }
       const old = Object.values(this.st.files).find((fe) => fe.gone && fe.fp === meta.fp);
       if (old && st.mtimeMs <= old.gone!) continue; // deleted on the iPad; the file stays here only
-      const item: Item = { id: randomUUID(), name: base, courseId, fp: meta.fp, pages: meta.pages, added: now, u: now };
+      if (meta.kind !== 'slides' && !picked[f.rel] && f.week) {
+        others.push({ rel: f.rel, kind: meta.kind ?? 'doc', sem: f.sem!, course: f.course!, week: f.week });
+        continue;
+      }
+      const courseId = f.sem && f.course ? this.courseFor(f.sem, f.course) : null;
+      const item: Item = {
+        id: randomUUID(), name: base, courseId, fp: meta.fp, pages: meta.pages, added: now, week: f.week ?? undefined, u: now,
+      };
       this.st.lib.items.push(item);
       const ent: FileEntry = { fp: meta.fp, pdf: f.rel };
       const side = this.sidecars(f.rel);
@@ -345,7 +402,15 @@ export class Store {
       log('새 강의', f.rel);
       changed = true;
     }
+    this.others = others;
     return changed;
+  }
+
+  /** The student chose to send this PDF (homework, past exam…) to the iPad too. */
+  pick(rel: string) {
+    if (!this.others.some((o) => o.rel === rel)) return false;
+    (this.st.picked ??= {})[rel] = Date.now();
+    return true;
   }
 
   /** Semester + course for a folder pair, made if they don't exist. */

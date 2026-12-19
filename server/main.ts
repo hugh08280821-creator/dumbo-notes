@@ -39,11 +39,43 @@ await store.load();
 
 // ---------- PDF facts (same fingerprint as pdf.js in the app) ----------
 const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+
+// Same sorting as study-os ingest.py (classify_pdf): only slide decks go to the iPad by themselves.
+const NOTE_WORDS = /필기|노트|note|메모|정리|굿노트|goodnotes|notability|손글씨|handwrit/i;
+const SYLLABUS_WORDS = /syllabus|강의\s*계획|강의계획서|course\s*info|공지/i;
+const EXAM_WORDS = /기출|시험|midterm|final|quiz|퀴즈|exam|중간|기말/i;
+const HW_WORDS = /과제|숙제|hw\d*|homework|assignment|problem\s*set|pset/i;
+
 async function pdfInfo(file: string) {
   const task = pdfjs.getDocument({ data: new Uint8Array(await fs.readFile(file)), verbosity: 0 });
   try {
     const doc = await task.promise;
-    return { fp: doc.fingerprints[0] ?? file, pages: doc.numPages };
+    const name = path.basename(file);
+    const n = Math.min(doc.numPages, 12);
+    let land = 0;
+    let chars = 0;
+    for (let i = 1; i <= n; i++) {
+      const pg = await doc.getPage(i);
+      const vp = pg.getViewport({ scale: 1 });
+      if (vp.width > vp.height * 1.1) land++;
+      const tc = await pg.getTextContent();
+      chars += tc.items.map((it) => ('str' in it ? it.str : '')).join('').replace(/\s/g, '').length;
+    }
+    chars /= Math.max(1, n);
+    const kind = NOTE_WORDS.test(name)
+      ? 'notes'
+      : SYLLABUS_WORDS.test(name)
+        ? 'syllabus'
+        : EXAM_WORDS.test(name) && land * 2 < n
+          ? 'exam'
+          : HW_WORDS.test(name)
+            ? 'hw'
+            : land * 2 >= n
+              ? 'slides'
+              : chars < 40
+                ? 'notes'
+                : 'doc';
+    return { fp: doc.fingerprints[0] ?? file, pages: doc.numPages, kind };
   } finally {
     await task.destroy();
   }
@@ -136,6 +168,8 @@ body{font:15px/1.6 -apple-system,'Apple SD Gothic Neo','Malgun Gothic',sans-seri
 main{max-width:640px;margin:0 auto;padding:28px 20px 60px}h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px}
 .card{background:#fff;border-radius:14px;padding:16px 18px;margin:12px 0;box-shadow:0 1px 3px rgba(0,0,0,.06)}
 .muted{color:#6b6b72;font-size:13px}.code{font:700 26px/1.2 ui-monospace,Consolas,monospace;letter-spacing:2px}
+.pick{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #eee}.pick:first-of-type{border-top:0}
+.pick .nm{flex:1;min-width:0;word-break:break-all}.pick button{background:#2f5fd0;color:#fff;border:0;border-radius:8px;padding:7px 12px;font:600 13px inherit;cursor:pointer}
 .addr{font:600 16px ui-monospace,Consolas,monospace;word-break:break-all}a.btn{display:inline-block;background:#2f5fd0;color:#fff;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;margin:6px 0}
 ol{padding-left:22px}li{margin:6px 0}code{background:#f0f0f3;padding:1px 5px;border-radius:5px}.ok{color:#1f8a4c;font-weight:700}
 </style></head><body><main>${inner}</main></body></html>`;
@@ -147,6 +181,22 @@ function syncAddresses(host?: string) {
   list.push(`https://${os.hostname().toLowerCase()}.local:${config.httpsPort}`); // still found when the IP changes
   if (host && !ips.includes(host) && host !== 'localhost' && host !== '127.0.0.1') list.unshift(`https://${host}:${config.httpsPort}`);
   return list;
+}
+
+const KIND: Record<string, string> = { hw: '과제', exam: '시험·기출', notes: '필기·스캔', syllabus: '강의계획서', doc: '문서' };
+
+/** PDFs in week folders that are not slide decks: sent to the iPad only when picked here. */
+function othersSection() {
+  const list = store.others;
+  if (!list.length) return '';
+  const rows = list
+    .map(
+      (o) => `<div class="pick"><div class="nm"><b>${esc(path.posix.basename(o.rel))}</b><br>
+<span class="muted">${esc(o.sem)} › ${esc(o.course)} › ${esc(o.week)} · ${esc(KIND[o.kind] ?? o.kind)}</span></div>
+<form method="post" action="/pick"><input type="hidden" name="rel" value="${esc(o.rel)}"><button>아이패드로 보내기</button></form></div>`,
+    )
+    .join('');
+  return `<h2>아이패드로 안 보낸 PDF</h2><div class="card"><div class="muted">강의 슬라이드는 저절로 가요. 과제·기출 같은 PDF는 필기하고 싶은 것만 보내세요. 다음 동기화 때 서재에 들어가요.</div>${rows}</div>`;
 }
 
 function setupPage(req: http.IncomingMessage) {
@@ -162,6 +212,7 @@ function setupPage(req: http.IncomingMessage) {
 <span class="muted">데이터 폴더</span> <code>${esc(store.root)}</code><br>
 <span class="muted">마지막 동기화</span> ${last ? esc(new Date(last.at).toLocaleString('ko-KR')) + ' · ' + esc(last.device) : '아직 없음'}</div>
 <a class="btn" href="/dumbo-notes/">노트북에서 필기 보기</a>
+${othersSection()}
 <h2>아이패드 · 아이폰 연결 (처음 한 번)</h2>
 <div class="card"><ol>
 <li>아이패드 <b>Safari</b>에서 아래 주소를 열고, 안내대로 인증서를 설치하고 신뢰로 켜요.<br><span class="addr">${lanAddresses().map((ip) => `http://${ip}:${config.httpPort}`).join('<br>')}</span></li>
@@ -291,7 +342,29 @@ function handler(secure: boolean, certs: () => ServerCert) {
       if (p === '/' && secure) {
         return send(res, 200, page('연결 OK', `<h1 class="ok">연결 OK</h1><p>인증서가 신뢰되어 있어요. 이제 Dumbo Notes 앱에서 동기화할 수 있어요.</p>`), MIME['.html']);
       }
-      if (p === '/') return send(res, 200, setupPage(req), MIME['.html']);
+      if (p === '/pick' && req.method === 'POST') {
+        // Only from the page above, opened on this laptop.
+        if (secure || !isLocalPage(req) || req.headers.origin !== `http://${req.headers.host}`) return send(res, 403, 'forbidden', 'text/plain');
+        const rel = new URLSearchParams((await body(req)).toString('utf8')).get('rel') ?? '';
+        await store.run(async () => {
+          if (store.pick(rel)) {
+            await store.scan(pdfInfo);
+            await store.finish();
+            log('아이패드로 보내기', rel);
+          }
+        });
+        res.writeHead(303, { Location: '/' });
+        return res.end();
+      }
+      if (p === '/') {
+        if (!secure && isLocalPage(req)) {
+          await store.run(async () => {
+            await store.scan(pdfInfo); // show PDFs added since the last sync
+            await store.finish();
+          });
+        }
+        return send(res, 200, setupPage(req), MIME['.html']);
+      }
       if (p === '/dumbo-notes') {
         res.writeHead(302, { Location: '/dumbo-notes/' });
         return res.end();
