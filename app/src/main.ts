@@ -26,12 +26,14 @@ import { imageURL, putImage } from './images';
 import {
   addSemester,
   closeDrawer,
+  courseById,
   currentCourseId,
   drawerOpen,
   hideLibrary,
   importPdf,
   itemById,
   itemPdf,
+  itemWeek,
   lib,
   libraryVisible,
   loadLibrary,
@@ -47,7 +49,8 @@ import {
 import { VIEWER } from './mode';
 import { closePalette, HL_PRESETS, openPalette, PEN_PRESETS } from './palette';
 import { kvDel, kvGet, kvSet, requestPersistence } from './store';
-import { setupSync, syncNow } from './sync';
+import { lendClaude, studyMeta, studyReady, studyUrl } from './study';
+import { askLaptop, setupSync, syncNow } from './sync';
 import { askText, closeMenu, openMenu } from './ui';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -674,8 +677,21 @@ function rememberPositions() {
 }
 function saveSession() {
   rememberPositions();
-  localStorage.setItem('dn-session', JSON.stringify({ panes: viewers.map((v) => v.item.id) }));
+  let study: { id: string; hash: string } | undefined;
+  if (studyPane) {
+    let hash = '';
+    try {
+      hash = studyPane.frame.contentWindow?.location.hash.replace(/^#/, '') ?? '';
+    } catch {
+      /* not loaded yet */
+    }
+    study = { id: studyPane.id, hash };
+  }
+  localStorage.setItem('dn-session', JSON.stringify({ panes: viewers.map((v) => v.item.id), study }));
 }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && studyPane) saveSession();
+});
 
 function setActive(v: Viewer | null) {
   activeViewer = v;
@@ -683,6 +699,7 @@ function setActive(v: Viewer | null) {
   updateUndoButtons();
   updateZoomLabel();
   const name = v?.item.name ?? '';
+  updateStudyButton();
   $('doc-name').textContent = viewers.length > 1 ? '' : name;
   document.title = name ? `${name} · Dumbo Notes` : 'Dumbo Notes';
 }
@@ -702,6 +719,128 @@ function layoutPanes() {
   }
   $('btn-split').classList.toggle('on', split);
   $('btn-split').title = split ? '한 화면으로 (지금 안 쓰는 쪽 닫기)' : '나란히 보기';
+  layoutStudy();
+}
+
+// ---------- study app pane (③: the course's study-os app beside the notes) ----------
+let studyPane: { el: HTMLElement; id: string; frame: HTMLIFrameElement } | null = null;
+let studyShare = Number(localStorage.getItem('dn-study-share')) || 0.46; // of the width (height when stacked)
+
+async function openStudy(id: string, hash = '') {
+  if (!(await studyReady(id))) {
+    toast('이 학습앱은 아직 이 기기에 없어요 · 집에서 동기화하면 받아요', 5000);
+    return;
+  }
+  const meta = VIEWER ? null : await studyMeta(id);
+  const course = lib.courses.find((c) => c.study === id);
+  showEditor();
+  closeStudy(false);
+  // Notes + study app side by side: a second PDF would leave too little room, keep the one in use.
+  if (viewers.length > 1) closePane(viewers.find((v) => v !== activeViewer) ?? viewers[1]);
+  const el = document.createElement('div');
+  el.className = 'study-pane';
+  const grip = document.createElement('div');
+  grip.className = 'study-grip';
+  grip.innerHTML = '<span></span>';
+  grip.title = '끌어서 크기 바꾸기';
+  grip.onpointerdown = (e) => {
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    el.classList.add('resizing');
+    const move = (ev: PointerEvent) => {
+      const r = workspace.getBoundingClientRect();
+      const stack = workspace.classList.contains('stack');
+      const f = stack ? (r.bottom - ev.clientY) / r.height : (r.right - ev.clientX) / r.width;
+      studyShare = Math.min(0.8, Math.max(0.2, f));
+      el.style.flexBasis = `${studyShare * 100}%`;
+    };
+    const up = () => {
+      el.classList.remove('resizing');
+      grip.removeEventListener('pointermove', move);
+      localStorage.setItem('dn-study-share', String(studyShare));
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up, { once: true });
+    grip.addEventListener('pointercancel', up, { once: true });
+  };
+  const head = document.createElement('div');
+  head.className = 'study-head';
+  const title = document.createElement('b');
+  title.textContent = course?.name ?? meta?.title ?? id;
+  const home = document.createElement('button');
+  home.className = 'tb-btn text';
+  home.textContent = '처음 화면';
+  home.onclick = () => (frame.src = studyUrl(id));
+  const close = document.createElement('button');
+  close.className = 'tb-btn icon';
+  close.setAttribute('aria-label', '학습앱 닫기');
+  close.title = '학습앱 닫기';
+  close.textContent = '×';
+  close.onclick = () => closeStudy();
+  head.append(title, home, close);
+  const frame = document.createElement('iframe');
+  frame.className = 'study-frame';
+  frame.title = `${title.textContent} 학습앱`;
+  frame.src = studyUrl(id, hash);
+  // Remember where in the app we are, so reopening Dumbo comes back to it.
+  frame.onload = () => frame.contentWindow?.addEventListener('hashchange', () => studyPane?.frame === frame && saveSession());
+  el.append(grip, head, frame);
+  workspace.append(el);
+  studyPane = { el, id, frame };
+  layoutStudy();
+  saveSession();
+}
+
+function layoutStudy() {
+  // Two PDFs side by side and the study app don't fit together: the second PDF wins (it was asked for last).
+  if (studyPane && viewers.length > 1) {
+    closeStudy(false);
+    saveSession();
+  }
+  if (studyPane) {
+    studyPane.el.style.order = '10';
+    studyPane.el.classList.toggle('alone', !viewers.length);
+    studyPane.el.style.flexBasis = viewers.length ? `${studyShare * 100}%` : '';
+
+    if (!viewers.length) {
+      $('doc-name').textContent = studyPane.el.querySelector('b')?.textContent ?? '';
+      document.title = `${$('doc-name').textContent} 학습앱 · Dumbo Notes`;
+    }
+  }
+  // iPad upright: one above the other, else each would be a narrow strip.
+  const two = viewers.length === 2 || (!!studyPane && viewers.length === 1);
+  workspace.classList.toggle('stack', two && window.innerHeight > window.innerWidth);
+  document.body.classList.toggle('study-only', !!studyPane && !viewers.length);
+  updateStudyButton();
+}
+
+function closeStudy(back = true) {
+  if (!studyPane) return;
+  studyPane.el.remove();
+  studyPane = null;
+  layoutStudy();
+  if (!back) return;
+  if (viewers.length) saveSession();
+  else goLibrary();
+}
+
+/** Toolbar book: the study app of the active lecture's course, at that week's unit. */
+function updateStudyButton() {
+  const b = $('btn-study');
+  const c = courseById(activeViewer?.item.courseId ?? null);
+  b.hidden = !c?.study && !studyPane;
+  b.classList.toggle('on', !!studyPane);
+  b.title = studyPane ? '학습앱 닫기' : '이 강의 주차의 학습앱 열기 (study-os)';
+}
+
+async function toggleStudy() {
+  if (studyPane) return closeStudy();
+  const item = activeViewer?.item;
+  const c = courseById(item?.courseId ?? null);
+  if (!item || !c?.study) return;
+  const weeks = (await studyMeta(c.study))?.weeks ?? {};
+  const unit = weeks[itemWeek(item)];
+  openStudy(c.study, unit ? `/u/${encodeURIComponent(unit)}` : '');
 }
 window.addEventListener('resize', layoutPanes);
 
@@ -866,6 +1005,7 @@ function showEditor() {
 
 async function goLibrary() {
   closeDrawer();
+  closeStudy(false);
   await closeAllPanes();
   localStorage.setItem('dn-session', JSON.stringify({ panes: [] }));
   document.body.classList.add('in-library');
@@ -874,6 +1014,7 @@ async function goLibrary() {
     mode: 'browse',
     onOpen: (item) => openInPane(0, item),
     onImport: (files, courseId) => importFiles(files, courseId, (item) => openInPane(0, item)),
+    onStudy: (id) => openStudy(id),
   });
   applyUpdate();
   if (VIEWER) syncNow(true); // the laptop view: pick up what the iPad sent
@@ -2526,6 +2667,8 @@ $('btn-zoom-in').innerHTML = icons.zoomIn;
 $('btn-zoom-out').innerHTML = icons.zoomOut;
 $('btn-finger').innerHTML = icons.finger;
 $('btn-split').innerHTML = icons.split;
+$('btn-study').innerHTML = icons.study;
+$('btn-study').onclick = () => toggleStudy();
 $('btn-page').innerHTML = icons.page;
 $('btn-questions').innerHTML = icons.question;
 $('btn-page').onclick = (e) => pageMenu(e.currentTarget as Element);
@@ -2786,11 +2929,21 @@ async function boot() {
     },
     toast,
     answersChanged,
+    studyChanged: (grew, apps) => {
+      // The app keeps its log in memory: reload it so it sees the merged one (and new files).
+      if (studyPane && (apps || grew.includes(studyPane.id))) studyPane.frame.contentWindow?.location.reload();
+    },
   });
-  const session = JSON.parse(localStorage.getItem('dn-session') || 'null') as { panes?: string[] } | null;
+  lendClaude((prompt, signal) => askLaptop(studyPane?.id ?? 'app', prompt, signal));
+  const session = JSON.parse(localStorage.getItem('dn-session') || 'null') as {
+    panes?: string[];
+    study?: { id: string; hash: string };
+  } | null;
   const items = (session?.panes ?? []).map(itemById).filter((i): i is Item => !!i);
-  if (!items.length) return goLibrary();
+  const study = session?.study && (await studyReady(session.study.id)) ? session.study : null;
+  if (!items.length && !study) return goLibrary();
   for (const [slot, item] of items.slice(0, 2).entries()) await openInPane(slot, item);
+  if (study) await openStudy(study.id, study.hash);
 }
 if (VIEWER) {
   document.body.classList.add('viewer');
@@ -2802,4 +2955,4 @@ boot().catch((err) => {
 });
 
 // Keep lib referenced for debugging in the console.
-(window as unknown as { dumbo: unknown }).dumbo = { lib, viewers: () => viewers };
+(window as unknown as { dumbo: unknown }).dumbo = { lib, viewers: () => viewers, openInPane, itemById };

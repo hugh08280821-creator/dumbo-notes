@@ -16,6 +16,7 @@ import { lanAddresses, loadConfig, log, saveConfig } from './config.ts';
 import type { InkDoc } from './flatten.ts';
 import { answersIndex, pending, prepare, QA, readAnswers, writeAnswer } from './qa.ts';
 import { Store, type Lib } from './store.ts';
+import { Study, type LogEvent } from './study.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIST = path.join(HERE, '..', 'app', 'dist');
@@ -38,6 +39,7 @@ if (argRoot > 0) {
 
 await store.load();
 const qa = new QA(store);
+const study = new Study(config.studyOs);
 
 // ---------- PDF facts (same fingerprint as pdf.js in the app) ----------
 const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -214,6 +216,21 @@ function qaSection() {
   return `<h2>질문 답</h2><div class="card">답을 기다리는 질문 ${s.waiting}개 · ${esc(state)}${login}</div>`;
 }
 
+function studySection() {
+  let apps: ReturnType<Study['list']> = [];
+  try {
+    apps = study.list();
+  } catch {
+    /* study-os folder unreadable */
+  }
+  if (!apps.length)
+    return `<h2>학습앱</h2><div class="card muted">study-os 학습앱을 찾지 못했어요 (<code>${esc(config.studyOs)}\dist</code>). 경로가 다르면 config.json의 <code>studyOs</code>를 고쳐 주세요.</div>`;
+  const rows = apps
+    .map((a) => `<li>${esc(a.title)} <span class="muted">· ${(a.size / 1e6).toFixed(0)}MB · ${esc(a.built || '')}</span></li>`)
+    .join('');
+  return `<h2>학습앱</h2><div class="card">아이패드가 동기화할 때 받아 두고, 서재의 과목 「학습앱」이나 필기 화면의 책 버튼으로 열어요. 「Claude에게 질문」과 채점은 집 와이파이에서만 돼요.<ul>${rows}</ul></div>`;
+}
+
 function setupPage(req: http.IncomingMessage) {
   const host = (req.headers.host ?? '').replace(/:\d+$/, '');
   const addrs = syncAddresses(host);
@@ -228,6 +245,7 @@ function setupPage(req: http.IncomingMessage) {
 <span class="muted">마지막 동기화</span> ${last ? esc(new Date(last.at).toLocaleString('ko-KR')) + ' · ' + esc(last.device) : '아직 없음'}</div>
 <a class="btn" href="/dumbo-notes/">노트북에서 필기 보기</a>
 ${qaSection()}
+${studySection()}
 ${othersSection()}
 <h2>아이패드 · 아이폰 연결 (처음 한 번)</h2>
 <div class="card"><ol>
@@ -255,6 +273,9 @@ ${addrs.map((a) => `<a class="btn" href="${esc(a)}/">${esc(a)}</a>`).join('<br>'
 
 // ---------- API ----------
 async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL, acc: Exclude<Access, null>) {
+  const sm = url.pathname.match(/^\/api\/study\/([^/]+)\/(manifest|log|ask|f)(?:\/(.+))?$/);
+  if (sm) return studyApi(req, res, decodeURIComponent(sm[1]), sm[2], sm[3] ? decodeURIComponent(sm[3]) : '');
+  if (url.pathname === '/api/study' && req.method === 'GET') return send(res, 200, { apps: study.list() });
   const m = url.pathname.match(/^\/api\/(\w+)(?:\/([^/]+))?$/);
   if (!m) return send(res, 404, { error: 'not found' });
   const [, what, rawId] = m;
@@ -269,6 +290,11 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const b = JSON.parse((await body(req)).toString('utf8') || '{}') as { device?: string; lib?: Partial<Lib> };
     const out = await store.run(async () => {
       await store.scan(pdfInfo);
+      try {
+        store.linkStudy(study.list());
+      } catch (e) {
+        log('학습앱 연결 실패', e);
+      }
       if (acc === 'rw' && b.lib) store.merge(b.lib);
       await store.arrange();
       if (acc === 'rw') store.st.lastSync = { at: Date.now(), device: String(b.device ?? '기기').slice(0, 60) };
@@ -337,6 +363,33 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   }
 
   return send(res, acc === 'ro' && method === 'PUT' ? 403 : 405, { error: 'not allowed' });
+}
+
+// ---------- study-os apps ----------
+async function studyApi(req: http.IncomingMessage, res: http.ServerResponse, id: string, what: string, rest: string) {
+  const method = req.method ?? 'GET';
+  if (what === 'manifest' && method === 'GET') return send(res, 200, { files: study.manifest(id) });
+  if (what === 'f' && method === 'GET') {
+    const f = await study.file(id, rest);
+    return f ? send(res, 200, f.data, f.type) : send(res, 404, { error: 'no such file' });
+  }
+  if (what === 'log') {
+    if (method === 'GET') return send(res, 200, { log: await study.readLog(id) });
+    if (method === 'PUT') {
+      const b = JSON.parse((await body(req)).toString('utf8') || '{}') as { log?: LogEvent[] };
+      return send(res, 200, { log: await study.mergeLog(id, Array.isArray(b.log) ? b.log : []) });
+    }
+  }
+  if (what === 'ask' && method === 'POST') {
+    const b = JSON.parse((await body(req)).toString('utf8') || '{}') as { prompt?: string };
+    if (!b.prompt?.trim()) return send(res, 400, { error: 'empty prompt' });
+    try {
+      return send(res, 200, { text: await study.ask(String(b.prompt).slice(0, 200_000)) });
+    } catch (e) {
+      return send(res, 502, { error: (e as Error).message });
+    }
+  }
+  return send(res, 405, { error: 'not allowed' });
 }
 
 function handler(secure: boolean, certs: () => ServerCert) {
@@ -423,6 +476,14 @@ function handler(secure: boolean, certs: () => ServerCert) {
       if (p === '/dumbo-notes') {
         res.writeHead(302, { Location: '/dumbo-notes/' });
         return res.end();
+      }
+      // The laptop viewer opens study apps from here (the iPad has them in its own cache). Course
+      // material: only for this laptop's own browser.
+      const sp = p.match(/^\/dumbo-notes\/study\/([^/]+)\/(.*)$/);
+      if (sp && !secure) {
+        if (!isLocalPage(req)) return send(res, 403, 'forbidden', 'text/plain');
+        const f = await study.file(decodeURIComponent(sp[1]), decodeURIComponent(sp[2]) || 'index.html');
+        return f ? send(res, 200, f.data, f.type) : send(res, 404, 'not found', 'text/plain');
       }
       if (p.startsWith('/dumbo-notes/') && !secure) {
         const rel = decodeURIComponent(p.slice('/dumbo-notes/'.length)) || 'index.html';

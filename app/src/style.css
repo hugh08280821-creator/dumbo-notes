@@ -515,7 +515,7 @@ body.in-library #app { visibility: hidden; }
 .lib-sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
 .lib-import { background: var(--accent); color: #fff; height: 38px; }
 .lib-cancel { display: none; }
-.lib-more[hidden] { display: none; }
+.lib-more[hidden], .lib-study[hidden], #btn-study[hidden] { display: none; }
 .library.pick .lib-cancel { display: inline-grid; color: var(--accent); }
 .library.pick .lib-cancel + .lib-titles .lib-title { font-size: 20px; }
 .lib-grid {
@@ -985,3 +985,61 @@ body.viewer .nav-add, body.viewer .drawer-import { display: none !important; }
 .qa-table th,
 .qa-table td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
 .qa-table th { background: #f6f6f8; font-weight: 600; }
+
+/* ---------- study app pane (③) ---------- */
+.study-pane {
+  flex: 0 0 46%;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  background: #fff;
+}
+.workspace.stack .study-pane { flex-basis: 50%; border-left: 0; border-top: 1px solid var(--line); }
+.study-pane.alone { flex: 1 1 0; border: 0; }
+.study-pane.alone .study-grip { display: none; }
+/* Drag the edge to share the screen differently. */
+.study-grip {
+  position: absolute;
+  z-index: 3;
+  left: -9px;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  cursor: col-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.study-grip span { width: 5px; height: 44px; border-radius: 3px; background: var(--line); }
+.workspace.stack .study-grip { left: 0; right: 0; top: -9px; bottom: auto; width: auto; height: 18px; cursor: row-resize; }
+.workspace.stack .study-grip span { width: 44px; height: 5px; }
+.study-pane.resizing .study-frame { pointer-events: none; }
+.study-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 2px 6px 2px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bar);
+}
+.study-head b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.study-head .tb-btn.icon { font-size: 22px; line-height: 1; }
+.study-frame { flex: 1; width: 100%; border: 0; background: #fff; }
+#btn-study.on { color: var(--accent); background: var(--accent-soft); }
+/* Only the study app is open: pen tools have nothing to act on. */
+body.study-only #tools,
+body.study-only #tool-options,
+body.study-only #btn-undo,
+body.study-only #btn-redo,
+body.study-only #btn-zoom-out,
+body.study-only #btn-zoom-reset,
+body.study-only #btn-zoom-in,
+body.study-only #btn-page,
+body.study-only #btn-questions,
+body.study-only #btn-split,
+body.study-only #btn-finger { display: none; }

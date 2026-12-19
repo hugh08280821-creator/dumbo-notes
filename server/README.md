@@ -50,3 +50,14 @@ node main.ts --root "C:\Users\<사용자>\Desktop"
   `node qa-cli.ts answer <askId> <답.md>`로 저장.
 - 답은 `~/.dumbo-notes/answers/<PDF 지문>.json`, 작업 파일은 `~/.dumbo-notes/qa-work/`. 질문 자체(메모·이어서 묻기·해결됨)는 필기 데이터에 있어요.
 - 상태는 `http://localhost:8764`의 「질문 답」.
+
+## 학습앱 (study-os)
+
+study-os(기본 `바탕화면\3-2\study-os`, 다르면 `~/.dumbo-notes/config.json`의 `studyOs`)가 빌드한 과목 앱(`dist/<과목 id>`)을
+아이패드가 동기화할 때 받아 두고 Dumbo 안에서 열어요. 강의 내용이라 GitHub에는 올라가지 않고 노트북 ↔ 아이패드로만 오가요.
+
+- 과목 폴더 안에 `study-app/`이 있는 과목(registry.yaml)은 그 과목에, study-os 안에 있는 과목은 학기 「3-2」 같은 새 학기로 서재에 생겨요.
+- 서재 과목 머리의 「학습앱」, 또는 필기 화면의 책 버튼 → 그 강의 주차의 단원(ingest.py `--done "<주차>" --unit <UID>`로 기록된 것).
+- 학습 기록은 동기화 때 `~/.dumbo-notes/study/<과목 id>.json`과 합쳐요.
+- 「Claude에게 질문」·채점은 집 와이파이에서 노트북의 Claude Code로 답해요(질문 답과 같은 로그인).
+

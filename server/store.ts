@@ -30,6 +30,7 @@ export interface Course {
   id: string;
   semesterId: string;
   name: string;
+  study?: string; // study-os course id: its study app opens from this course
   u?: number;
 }
 export interface Item {
@@ -146,6 +147,50 @@ export class Store {
     return { ink: `${dir}/${INK_DIR}/${base}${INK_SUFFIX}`, flat: `${dir}/${base}${FLAT_SUFFIX}` };
   }
 
+  /** A course's folder on this laptop (it may not exist yet). */
+  courseAbs(c: Course) {
+    const d = this.courseDir(c);
+    return d ? this.abs(d) : null;
+  }
+
+  /**
+   * Attach study-os apps to the library: a course whose folder holds `study-app/` with that id gets
+   * `study`; apps that live elsewhere (the study-os folder itself, e.g. last semester) get a course of
+   * their own, unless the student deleted it. Returns whether the library changed.
+   */
+  linkStudy(apps: { id: string; title: string; home: string | null; semester: string }[]) {
+    const L = this.st.lib;
+    const deleted = L.deleted ?? {};
+    const now = Date.now();
+    let changed = false;
+    for (const a of apps) {
+      let c = L.courses.find((x) => x.study === a.id) ?? L.courses.find((x) => x.id === `so-${a.id}`);
+      const same = (p: string | null) => !!p && !!a.home && path.resolve(p).toLowerCase() === path.resolve(a.home).toLowerCase();
+      if (!c && a.home) c = L.courses.find((x) => same(this.courseAbs(x)));
+      if (c) {
+        if (c.study !== a.id) {
+          c.study = a.id;
+          c.u = now;
+          changed = true;
+        }
+        continue;
+      }
+      if (a.home) continue; // its course folder is not in the library yet
+      const sid = `so-sem-${a.semester}`;
+      const cid = `so-${a.id}`;
+      if (deleted[cid]) continue;
+      if (!L.semesters.some((x) => x.id === sid) && !deleted[sid]) {
+        const byName = L.semesters.find((x) => x.name === a.semester);
+        if (!byName) L.semesters.push({ id: sid, name: a.semester, u: now });
+      }
+      const sem = L.semesters.find((x) => x.id === sid) ?? L.semesters.find((x) => x.name === a.semester);
+      if (!sem) continue;
+      L.courses.push({ id: cid, semesterId: sem.id, name: a.title, study: a.id, u: now });
+      changed = true;
+    }
+    return changed;
+  }
+
   /** Where a lecture's files are, for answering its questions. */
   lecture(id: string) {
     const item = this.item(id);
@@ -201,7 +246,7 @@ export class Store {
       return [...m.values()].filter((r) => !((L.deleted[r.id] ?? -1) >= (r.u ?? 0)));
     };
     L.semesters = pick(L.semesters, remote.semesters, ({ id, name, start, u }) => ({ id, name, start, u }));
-    L.courses = pick(L.courses, remote.courses, ({ id, semesterId, name, u }) => ({ id, semesterId, name, u }));
+    L.courses = pick(L.courses, remote.courses, ({ id, semesterId, name, study, u }) => ({ id, semesterId, name, study, u }));
     L.items = pick(L.items, remote.items, ({ id, name, courseId, fp, pages, added, week, u }) => ({ id, name, courseId, fp, pages, added, week, u }));
     // The same PDF added on both sides before a sync: keep one lecture.
     const byFp = new Map<string, Item>();

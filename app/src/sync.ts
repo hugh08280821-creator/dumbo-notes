@@ -9,6 +9,7 @@ import { imageBlob } from './images';
 import { dropItemData, lib, rebuildThumb, saveLibrary, setSyncStatus, syncHooks, type Library, type Item } from './library';
 import { VIEWER } from './mode';
 import { kvGet, kvKeys, kvSet } from './store';
+import { syncStudyApps, syncStudyLogs } from './study';
 import { askForm } from './ui';
 
 interface Conn {
@@ -41,6 +42,7 @@ export interface SyncEnv {
   afterSync: (changed: boolean) => void;
   toast: (text: string, ms?: number) => void;
   answersChanged: () => void; // new answers to show on open documents
+  studyChanged: (logsGrew: string[], appsChanged: boolean) => void; // reload open study apps
 }
 let env: SyncEnv;
 
@@ -223,6 +225,19 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
     saveConn();
     // Answers, after our questions went up.
     const qa = await pullAnswers(base);
+    // Study apps (③): files for this device, and the learning logs merged both ways.
+    const studyIds = [...new Set(lib.courses.map((c) => c.study).filter((x): x is string => !!x))];
+    if (studyIds.length) {
+      const c = (p: string, i?: RequestInit, t?: number) => call(base, p, i, t);
+      let apps = 0;
+      try {
+        apps = await syncStudyApps(c, new Set(studyIds), (t) => env.toast(t, 4000));
+      } catch (e) {
+        if (!quiet) env.toast(`학습앱을 다 받지 못했어요 (다음 동기화 때 이어서): ${(e as Error).message}`, 6000);
+      }
+      const grew = await syncStudyLogs(c, studyIds).catch(() => [] as string[]);
+      if (apps || grew.length) env.studyChanged(grew, apps > 0);
+    }
     const parts = [sent && `${sent}개 보냄`, got && `${got}개 받음`, qa.got && `질문 답 ${qa.got}개`].filter(Boolean);
     if (!quiet || parts.length) env.toast(parts.length ? `동기화 완료 · ${parts.join(', ')}` : '동기화 완료 · 바뀐 것 없음');
     if (qa.waiting && !VIEWER) {
@@ -238,6 +253,31 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
     showStatus();
     env.afterSync(changed);
   }
+}
+
+// ---------- Claude for study apps ----------
+/** One Claude call answered on the laptop (study-os "Claude에게 묻기", grading). Only at home. */
+export async function askLaptop(studyId: string, prompt: string, signal?: AbortSignal): Promise<string> {
+  if (!conn) throw new Error('노트북과 연결돼 있지 않아요 (서재 → 동기화)');
+  let base: string;
+  try {
+    base = await reach(true);
+  } catch {
+    throw new Error('Claude는 집 와이파이에서 노트북에 연결돼 있을 때만 쓸 수 있어요');
+  }
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (conn.code) headers.set('Authorization', 'Bearer ' + conn.code);
+  const timeout = AbortSignal.timeout(300_000);
+  const r = await fetch(`${base}/api/study/${encodeURIComponent(studyId)}/ask`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ prompt }),
+    cache: 'no-store',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  const j = (await r.json().catch(() => ({}))) as { text?: string; error?: string };
+  if (!r.ok || !j.text) throw new Error(j.error || `노트북이 답하지 못했어요 (${r.status})`);
+  return j.text;
 }
 
 // ---------- answers ----------

@@ -22,6 +22,7 @@ export interface Config {
   code: string; // connection code typed once on the iPad
   httpPort: number; // setup page, certificate download, laptop viewer
   httpsPort: number; // sync API for the iPad / iPhone
+  studyOs: string; // the study-os folder (engine + built course apps in dist/)
 }
 
 /** Easy to read and type: no 0/O, 1/I/L. */
@@ -41,6 +42,7 @@ export function loadConfig(): Config {
     code: c.code ?? newCode(),
     httpPort: c.httpPort ?? 8764,
     httpsPort: c.httpsPort ?? 8765,
+    studyOs: c.studyOs ?? path.join(os.homedir(), 'Desktop', '3-2', 'study-os'),
   };
   if (JSON.stringify(full) !== JSON.stringify(c)) saveConfig(full);
   return full;

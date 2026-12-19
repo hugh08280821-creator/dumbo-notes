@@ -23,9 +23,25 @@ self.addEventListener('activate', (e) => {
   );
 });
 
+// Study apps (study-os, ③) live in their own caches `dn-study-<id>`, filled by the page on sync.
+const STUDY = new URL('study/', self.registration.scope).pathname;
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== location.origin) return;
+  if (url.pathname.startsWith(STUDY)) {
+    const id = decodeURIComponent(url.pathname.slice(STUDY.length).split('/')[0] || '');
+    let key = url.origin + url.pathname;
+    if (key.endsWith('/')) key += 'index.html';
+    e.respondWith(
+      caches
+        .open('dn-study-' + id)
+        .then((c) => c.match(key, { ignoreSearch: true, ignoreVary: true }))
+        .then((r) => r || fetch(req)), // the laptop viewer: straight from the server
+    );
+    return;
+  }
   if (req.mode === 'navigate') {
     // The app is one page: always answer with the cached shell, network only if it is missing.
     e.respondWith(caches.match('./', { cacheName: CACHE, ignoreVary: true }).then((r) => r || fetch(req)));

@@ -21,6 +21,7 @@ export interface Course {
   id: string;
   semesterId: string;
   name: string;
+  study?: string; // study-os course id: the course's study app (set by the laptop)
   u?: number;
 }
 export interface Item {
@@ -179,6 +180,7 @@ export interface LibraryOptions {
   onOpen: (item: Item) => void;
   onImport: (files: File[], courseId: string | null) => void;
   onCancel?: () => void;
+  onStudy?: (studyId: string) => void;
 }
 let opts: LibraryOptions | null = null;
 
@@ -196,6 +198,7 @@ root.innerHTML = `
       <button class="tb-btn text lib-cancel">취소</button>
       <div class="lib-titles"><h1 class="lib-title"></h1><div class="lib-sub"></div></div>
       <button class="tb-btn icon lib-more" title="과목 관리">⋯</button>
+      <button class="tb-btn text lib-study" title="이 과목의 study-os 학습앱" hidden>학습앱</button>
       <button class="tb-btn text lib-sync" title="노트북과 동기화"><span class="sync-ico"></span><span class="sync-label">동기화</span></button>
       <button class="tb-btn text lib-import">PDF 가져오기</button>
     </header>
@@ -322,6 +325,8 @@ function render() {
   const title = q<HTMLHeadingElement>('.lib-title');
   const sub = q<HTMLDivElement>('.lib-sub');
   const moreBtn = q<HTMLButtonElement>('.lib-more');
+  const studyBtn = q<HTMLButtonElement>('.lib-study');
+  studyBtn.hidden = true;
   let items: Item[];
   if (sel.kind === 'course') {
     const c = courseById(sel.id)!;
@@ -330,6 +335,8 @@ function render() {
     items = lib.items.filter((i) => i.courseId === c.id).sort(byName);
     moreBtn.hidden = opts?.mode === 'pick';
     moreBtn.onclick = () => courseMenu(moreBtn, c);
+    studyBtn.hidden = !c.study || opts?.mode === 'pick' || !opts?.onStudy;
+    studyBtn.onclick = () => c.study && opts?.onStudy?.(c.study);
   } else if (sel.kind === 'unfiled') {
     title.textContent = '미분류';
     sub.textContent = '과목에 넣지 않은 자료';
@@ -349,7 +356,11 @@ function render() {
     const e = document.createElement('div');
     e.className = 'lib-empty';
     e.textContent =
-      sel.kind === 'course' ? '아직 자료가 없어요. 「PDF 가져오기」로 강의 PDF를 넣어 보세요.' : '아직 자료가 없어요.';
+      sel.kind === 'course'
+        ? courseById(sel.id)?.study
+          ? '강의 PDF는 아직 없어요. 위의 「학습앱」으로 이 과목 학습앱을 열 수 있어요.'
+          : '아직 자료가 없어요. 「PDF 가져오기」로 강의 PDF를 넣어 보세요.'
+        : '아직 자료가 없어요.';
     grid.append(e);
     return;
   }

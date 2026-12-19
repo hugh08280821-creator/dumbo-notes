@@ -136,7 +136,7 @@ export async function pending(store: Store): Promise<Pending[]> {
 }
 
 // ---------- material for one ask ----------
-function run(cmd: string, args: string[], opts: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; timeout?: number }) {
+export function run(cmd: string, args: string[], opts: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; timeout?: number }) {
   return new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
     const ch = spawn(cmd, args, { cwd: opts.cwd, env: opts.env ?? process.env, windowsHide: true });
     let out = '';
@@ -279,7 +279,7 @@ export async function findClaude(): Promise<string | null> {
 }
 
 /** Environment for the headless run, without what a Claude app session leaves behind. */
-function cleanEnv(): NodeJS.ProcessEnv {
+export function cleanEnv(): NodeJS.ProcessEnv {
   const e: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (/^(CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN)|CLAUDE_AGENT|CLAUDE_DESKTOP|ANTHROPIC_BASE_URL|MCP_)/i.test(k)) continue;

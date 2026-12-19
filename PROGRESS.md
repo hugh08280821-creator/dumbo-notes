@@ -1,6 +1,6 @@
 # 진행 상황
 
-## 현재 단계: study-os 연계 ① 주차 폴더 + ② M3 질문 답 카드 완료 (2026-12-20). 자동 답까지 확인. 다음은 ③ 학습앱을 Dumbo 안에
+## 현재 단계: study-os 연계 ①②③ 완료 (2026-12-20). 학습앱이 Dumbo 안에서 열림 (노트북에서 시험 완료, 아이패드 확인 대기). 다음은 「이번 주 학습자료 만들기」 버튼
 
 - 주소: https://hugh08280821-creator.github.io/dumbo-notes/
 - 저장소: https://github.com/hugh08280821-creator/dumbo-notes (공개, 코드만)
@@ -116,6 +116,18 @@
    - 학습 기록(study-os:<id>:log 이벤트)도 동기화. study-os의 Claude 기능(묻기·채점)은 claude.ai 아티팩트 전용이라 Dumbo 안에선 노트북 경유로 따로 만들어야 함
    - 학습자료 만들기('이번주 반영해줘'): **둘 다** — 아이패드 버튼으로 노트북에 요청(노트북이 Claude를 백그라운드로 돌림) + 노트북 Claude Code에서 직접도
    - 순서: ① 주차 폴더 구조 → ② M3 질문 답 카드 → ③ 학습앱을 Dumbo 안에
+   - **③ 학습앱 완료 (2026-12-20)** — 결정: 3-2 과목도 같이(자기 학기로), 전부 받기(슬라이드 그림 포함, 과목당 30~80MB),
+     Claude 기능은 이번에 같이(집에서만, 노트북 경유), 아이패드 「이번 주 학습자료 만들기」 버튼은 다음 단계로
+     - 서버 server/study.ts: config `studyOs`(기본 바탕화면\3-2\study-os)의 `dist/<id>`(example·_smoke 제외) 목록·버전(파일 크기+시각 해시)·
+       주차→단원(study-app/ingest.json). API: GET /api/study, /api/study/<id>/manifest, /api/study/<id>/f/<경로>(index.html에 window.claude 빌려 쓰는 줄 삽입),
+       GET·PUT /api/study/<id>/log(이벤트 합치기, `~/.dumbo-notes/study/<id>.json`), POST /api/study/<id>/ask(`claude -p`, 도구 없음)
+     - 서재 연결 store.linkStudy: 과목 폴더에 study-app이 있으면(registry) 그 과목에 `study`, study-os 안에 있는 과목(3-2)은 학기 「3-2」·과목 id `so-<id>`로 새로 만듦(지우면 다시 안 생김)
+     - 앱 app/src/study.ts: 동기화 때 바뀐 파일만 Cache Storage `dn-study-<id>`에 받기(6개씩, 중간에 끊기면 이어받기) → 서비스 워커가 `/dumbo-notes/study/<id>/…`로 내줌(오프라인 OK).
+       노트북 보기(8764)는 서버에서 바로. 학습 기록 localStorage `study-os:<id>:log` 양방향 합치고 열린 앱 새로고침
+     - 화면: 서재 과목 머리의 「학습앱」, 필기 화면 책 버튼(그 강의 주차의 단원 `#/u/<단원>`으로). 가로는 오른쪽, 세로는 아래, 경계 끌어 크기 조절,
+       PDF 두 개 나란히일 땐 하나만 남김. 다시 열면 보던 곳으로(dn-session.study)
+     - Claude: `window.dumboClaude.use('sample')` → POST /ask. 집 밖이면 "집 와이파이에서만" 오류. 시험: 질문 창에서 DTFT/DFT 질문 → 약 5~20초에 답(수식 렌더)
+     - 시험 서버에서 5과목 모두 받기 약 13초(localhost). 아이패드 와이파이에선 처음 한 번 236MB라 몇 분 걸릴 수 있음
 3. (나중에, 사용자가 꺼낼 때) 필기 중 실시간 질문 — 2026-12-18 논의, 보류
    - 쓰는 장소(강의실/노트북 지참 여부/집)는 아직 미정
    - 순서 합의: 먼저 「Claude 앱으로 보내기」(질문 영역 사진+메모를 공유 창으로 Claude iOS 앱에 넘김, 추가 비용 없음)
