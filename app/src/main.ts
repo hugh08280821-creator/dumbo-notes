@@ -53,7 +53,8 @@ import { kvDel, kvGet, kvSet, requestPersistence } from './store';
 import { lendClaude, studyMeta, studyReady, studyUrl } from './study';
 import { jobFor, jobLabel, loadJobs, type Job } from './make';
 import { askLaptop, refreshJobs, requestMake, setupSync, syncNow } from './sync';
-import { askText, closeMenu, confirmBox, infoBox, openMenu, type MenuItem } from './ui';
+import { makeNotePdf, PAPERS, type Paper } from './notepdf';
+import { askNote, askText, closeMenu, confirmBox, infoBox, openMenu, type MenuItem } from './ui';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -1120,6 +1121,7 @@ async function goLibrary() {
     onOpen: (item) => openInPane(0, item),
     onImport: (files, courseId) => importFiles(files, courseId, (item) => openInPane(0, item)),
     onStudy: (id) => openStudy(id),
+    onNewNote: (courseId) => newNote(courseId),
   });
   applyUpdate();
   if (VIEWER) syncNow(true); // the laptop view: pick up what the iPad sent
@@ -1142,6 +1144,22 @@ function pickFor(target: Viewer | null) {
       }),
     onCancel: () => hideLibrary(),
   });
+}
+
+// ---------- new blank notes (notepdf.ts) ----------
+async function newNote(courseId: string | null) {
+  const d = new Date();
+  const r = await askNote(`노트 ${d.getMonth() + 1}월 ${d.getDate()}일`, PAPERS);
+  if (!r) return;
+  try {
+    const bytes = makeNotePdf(r.paper as Paper);
+    const { item } = await importPdf(bytes.buffer.slice(0) as ArrayBuffer, r.name, courseId);
+    refreshLibrary();
+    await openInPane(0, item);
+    toast('새 노트를 만들었어요 · 마지막 쪽에 쓰면 다음 쪽이 생겨요', 3500);
+  } catch (e) {
+    toast('노트를 만들지 못했어요: ' + (e as Error).message, 5000);
+  }
 }
 
 async function importFiles(files: File[], courseId: string | null, openOne: (item: Item) => void) {
@@ -1212,7 +1230,20 @@ function commit(doc: Doc, changes: NonNullable<Op["changes"]>) {
       !same(c.before.questions, c.after.questions),
   );
   if (!real.length) return;
-  doc.undo.push({ changes: real });
+  // A note grows by itself: writing on its last (empty) page adds the next one, undone together.
+  const last = doc.pages[doc.pages.length - 1];
+  const empty = (s: Snap) => !s.strokes.length && !s.images.length && !s.texts.length && !s.questions.length;
+  const grow = doc.paper && real.some((c) => c.page === last && empty(c.before) && !empty(c.after));
+  if (grow) {
+    const before = doc.pages.slice();
+    const page: DocPage = {
+      id: newId(), pdf: last.pdf ?? 0, index: 0, wPt: last.wPt, hPt: last.hPt, H: last.H,
+      strokes: [], images: [], texts: [], questions: [],
+    };
+    const after = [...before, page];
+    doc.undo.push({ changes: real, layout: { before, after } });
+    setLayout(doc, after.slice());
+  } else doc.undo.push({ changes: real });
   if (doc.undo.length > 200) doc.undo.shift();
   doc.redo = [];
   syncViews(doc, real.map((c) => c.page), activeViewer);
@@ -2475,6 +2506,8 @@ function pageMenu(anchor: Element) {
   const items = [{ label: `${pv.index + 1}쪽 뒤에 빈 쪽 넣기`, fn: () => insertBlank(v, pv) }];
   if (pv.page.pdf === null) {
     items.push({ label: `${pv.index + 1}쪽(빈 쪽) 지우기`, fn: () => deleteBlank(v, pv) });
+  } else if (v.doc.paper && v.doc.pages.length > 1) {
+    items.push({ label: `${pv.index + 1}쪽 지우기`, fn: () => deleteBlank(v, pv) });
   }
   items.push({ label: '필기 데이터 내보내기 (JSON)', fn: exportJson });
   openMenu(anchor, items, `${pv.index + 1}쪽`);
@@ -2484,7 +2517,8 @@ function insertBlank(v: Viewer, after: PageView) {
   const doc = v.doc;
   const { wPt, hPt, H } = after.page;
   const page: DocPage = {
-    id: newId(), pdf: null, index: 0, wPt, hPt, H,
+    // In a note the new page gets the note's paper (its one PDF page); elsewhere a white page.
+    id: newId(), pdf: doc.paper ? 0 : null, index: 0, wPt, hPt, H,
     strokes: [], images: [], texts: [], questions: [],
   };
   const before = doc.pages.slice();
@@ -2504,7 +2538,7 @@ function deleteBlank(v: Viewer, pv: PageView) {
     before,
     before.filter((p) => p !== pv.page),
   );
-  toast('빈 쪽을 지웠어요 · 실행취소로 되돌릴 수 있어요');
+  toast(`${pv.page.pdf === null ? '빈 ' : ''}쪽을 지웠어요 · 실행취소로 되돌릴 수 있어요`);
 }
 
 // ---------- pointer routing ----------

@@ -208,10 +208,21 @@ export async function flatten(
   const out = await PDFDocument.create();
   out.registerFontkit(fontkit);
   const pages = pagesOf(doc, src.getPageCount());
-  const copied = await out.copyPages(
-    src,
-    pages.filter((p) => p.pdf !== null).map((p) => p.pdf!),
-  );
+  // A note uses its one PDF page (the paper) again and again. One copyPages call would hand back the
+  // same page object for a repeat, and ink drawn on one would show on all: copy repeats one by one.
+  const wanted = pages.filter((p) => p.pdf !== null).map((p) => p.pdf!);
+  const seen = new Set<number>();
+  const firsts = wanted.filter((n) => !seen.has(n) && !!seen.add(n));
+  const once = await out.copyPages(src, firsts);
+  const byFirst = new Map(firsts.map((n, i) => [n, once[i]]));
+  const copied: typeof once = [];
+  for (const n of wanted) {
+    const c = byFirst.get(n);
+    if (c) {
+      copied.push(c);
+      byFirst.delete(n);
+    } else copied.push((await out.copyPages(src, [n]))[0]);
+  }
 
   const needsFont = pages.some((p) => p.x.length || p.q.length);
   let font: PDFFont | null = null;

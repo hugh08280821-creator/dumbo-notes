@@ -181,6 +181,7 @@ export interface LibraryOptions {
   onImport: (files: File[], courseId: string | null) => void;
   onCancel?: () => void;
   onStudy?: (studyId: string) => void;
+  onNewNote?: (courseId: string | null) => void;
 }
 let opts: LibraryOptions | null = null;
 
@@ -200,6 +201,7 @@ root.innerHTML = `
       <button class="tb-btn icon lib-more" title="과목 관리">⋯</button>
       <button class="tb-btn text lib-study" title="이 과목의 study-os 학습앱" hidden>학습앱</button>
       <button class="tb-btn text lib-sync" title="노트북과 동기화"><span class="sync-ico"></span><span class="sync-label">동기화</span></button>
+      <button class="tb-btn text lib-note" title="빈 노트 만들기">새 노트</button>
       <button class="tb-btn text lib-import">PDF 가져오기</button>
     </header>
     <div class="lib-grid"></div>
@@ -221,6 +223,7 @@ function pickFiles(to: (files: File[], courseId: string | null) => void) {
   fileInput.click();
 }
 q<HTMLButtonElement>('.lib-import').onclick = () => pickFiles((f, c) => opts?.onImport(f, c));
+q<HTMLButtonElement>('.lib-note').onclick = () => opts?.onNewNote?.(currentCourseId());
 fileInput.onchange = () => {
   const files = Array.from(fileInput.files ?? []);
   fileInput.value = '';

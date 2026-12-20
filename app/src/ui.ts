@@ -159,6 +159,51 @@ export function infoBox(title: string, body: HTMLElement, actions: { key: string
   });
 }
 
+/** 「새 노트」: a name and one of the papers. */
+export function askNote(defaultName: string, papers: { id: string; label: string }[]): Promise<{ name: string; paper: string } | null> {
+  let result: { name: string; paper: string } | null = null;
+  return dialog((d, done) => {
+    const form = document.createElement('form');
+    const h = document.createElement('h2');
+    h.textContent = '새 노트';
+    const label = document.createElement('label');
+    label.className = 'dlg-label';
+    label.textContent = '이름';
+    const input = document.createElement('input');
+    input.value = defaultName;
+    input.autocomplete = 'off';
+    label.append(input);
+    const row = document.createElement('div');
+    row.className = 'paper-row';
+    let paper = papers[0].id;
+    const pick = (id: string) => {
+      paper = id;
+      for (const b of row.querySelectorAll<HTMLButtonElement>('button')) b.classList.toggle('on', b.dataset.paper === id);
+    };
+    for (const p of papers) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.paper = p.id;
+      b.innerHTML = `<span class="paper-swatch paper-${p.id}"></span><span>${p.label}</span>`;
+      b.onclick = () => pick(p.id);
+      row.append(b);
+    }
+    pick(paper);
+    const submit = () => {
+      result = { name: input.value.trim() || defaultName, paper };
+      done('ok');
+    };
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      submit();
+    };
+    form.append(h, label, row);
+    buttons(form, '만들기', false, submit, () => done(null));
+    d.append(form);
+    setTimeout(() => input.select());
+  }).then((r) => (r === 'ok' ? result : null));
+}
+
 export interface Field {
   label: string;
   value?: string;

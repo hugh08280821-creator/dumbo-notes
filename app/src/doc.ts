@@ -105,6 +105,7 @@ export class Doc {
   redo: Op[] = [];
   users = 0;
   thumbStale = false;
+  paper: string | null = null; // a note made in the app (notepdf.ts): its paper; null for a lecture PDF
   private dirty = false;
   private saving: Promise<void> | null = null;
   private pageCache = new Map<number, Promise<PDFPageProxy>>();
@@ -124,6 +125,10 @@ export class Doc {
     const pdf = await task.promise;
     const key = 'ink:' + (pdf.fingerprints[0] ?? id);
     const doc = new Doc(id, name, key, pdf, task);
+    const meta = (await pdf.getMetadata().catch(() => null)) as { info?: { Custom?: Map<string, unknown> | Record<string, unknown> } } | null;
+    const custom = meta?.info?.Custom;
+    const paper = custom instanceof Map ? custom.get('DumboPaper') : custom?.DumboPaper; // a Map in pdf.js 6
+    doc.paper = typeof paper === 'string' ? paper : null;
     const saved = await kvGet<Saved>(key);
     const sizes = await Promise.all(
       Array.from({ length: pdf.numPages }, async (_, i) => {

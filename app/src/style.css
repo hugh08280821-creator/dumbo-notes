@@ -877,7 +877,7 @@ body.in-library #app { visibility: hidden; }
 body.viewer #tools, body.viewer #tool-options, body.viewer .tb-center .sep,
 body.viewer #btn-undo, body.viewer #btn-redo, body.viewer #btn-page, body.viewer #btn-finger,
 body.viewer .lib-import, body.viewer .lib-more, body.viewer .card-more, body.viewer .nav-more,
-body.viewer .nav-add, body.viewer .drawer-import { display: none !important; }
+body.viewer .nav-add, body.viewer .drawer-import, body.viewer .lib-note { display: none !important; }
 .lib-week { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; min-height: 34px; font-weight: 700; font-size: 14px; color: #4a4a4f; padding: 10px 2px 0; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
 .lib-week > span { flex: 1; }
 .lib-make { border: 1px solid var(--line); background: #fff; color: var(--accent); border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 12.5px; font-weight: 600; margin-bottom: 4px; }
@@ -1054,3 +1054,13 @@ body.study-only #btn-finger { display: none; }
 .dlg-body ul, .dlg-body ol { margin: 4px 0 8px; padding-left: 20px; }
 .dlg-body .muted { color: #77777d; font-size: 13px; }
 .dlg-body .err { color: #b42318; white-space: pre-wrap; }
+
+/* ---------- 새 노트 ---------- */
+.lib-note { height: 38px; color: var(--accent); }
+.paper-row { display: flex; gap: 8px; margin: 12px 0 4px; }
+.paper-row button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 4px; border: 1.5px solid var(--line); border-radius: 10px; background: #fff; font: inherit; font-size: 13px; color: #3a3a40; }
+.paper-row button.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 700; }
+.paper-swatch { width: 44px; height: 58px; border: 1px solid #d9dce3; border-radius: 3px; background-color: #fff; }
+.paper-lined { background-image: repeating-linear-gradient(to bottom, transparent 0 7px, #b8c9e6 7px 8px); background-position: 0 6px; }
+.paper-grid { background-image: linear-gradient(#d4dcea 1px, transparent 1px), linear-gradient(90deg, #d4dcea 1px, transparent 1px); background-size: 5px 5px; }
+.paper-dot { background-image: radial-gradient(#9ea8b8 0.8px, transparent 1px); background-size: 6px 6px; }
