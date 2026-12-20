@@ -43,10 +43,23 @@ const cacheName = (id: string) => `dn-study-${id}`;
 
 export const studyMeta = (id: string) => kvGet<StudyMeta>('study:' + id);
 
+/**
+ * Whether the copy here is whole. The browser may clear Cache Storage on its own (iPad Safari does when
+ * space runs low) while our record of it stays: then forget the record, so the next sync fetches it all.
+ */
+async function cacheIntact(id: string, meta: StudyMeta | undefined): Promise<boolean> {
+  if (!meta?.version) return false;
+  const hit = await (await caches.open(cacheName(id))).match(fileUrl(id, 'index.html')).catch(() => undefined);
+  if (hit) return true;
+  await kvSet('study:' + id, { ...meta, version: null, files: {} });
+  return false;
+}
+
 /** The app can be opened here: the laptop viewer always, this device once downloaded. */
 export async function studyReady(id: string) {
   if (VIEWER) return true;
-  return !!(await studyMeta(id))?.version;
+  if (!('caches' in window)) return false;
+  return cacheIntact(id, await studyMeta(id));
 }
 
 // ---------- download ----------
@@ -62,7 +75,8 @@ export async function syncStudyApps(call: Call, wanted: Set<string>, progress: (
       await kvSet('study:' + app.id, { id: app.id, title: app.title, version: app.version, files: {}, weeks: app.weeks, size: app.size });
       continue;
     }
-    const old = await studyMeta(app.id);
+    let old = await studyMeta(app.id);
+    if (old?.version && !(await cacheIntact(app.id, old))) old = await studyMeta(app.id);
     if (old?.version === app.version) {
       if (JSON.stringify(old.weeks) !== JSON.stringify(app.weeks)) await kvSet('study:' + app.id, { ...old, weeks: app.weeks });
       continue;

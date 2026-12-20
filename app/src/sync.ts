@@ -9,6 +9,7 @@ import { imageBlob } from './images';
 import { dropItemData, lib, rebuildThumb, saveLibrary, setSyncStatus, syncHooks, type Library, type Item } from './library';
 import { VIEWER } from './mode';
 import { kvGet, kvKeys, kvSet } from './store';
+import { makeActive, setJobs, type Job } from './make';
 import { syncStudyApps, syncStudyLogs } from './study';
 import { askForm } from './ui';
 
@@ -23,6 +24,7 @@ interface SyncReply {
   pdfs: string[];
   inks: Record<string, number>;
   imgs: string[];
+  make?: Job[];
 }
 interface QaReply {
   answers: Record<string, number>; // fp → when its answers changed on the laptop
@@ -43,6 +45,7 @@ export interface SyncEnv {
   toast: (text: string, ms?: number) => void;
   answersChanged: () => void; // new answers to show on open documents
   studyChanged: (logsGrew: string[], appsChanged: boolean) => void; // reload open study apps
+  makeChanged: (finished: Job[]) => void; // 「학습자료 만들기」 jobs moved on
 }
 let env: SyncEnv;
 
@@ -163,6 +166,7 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
       })
     ).json()) as SyncReply;
     changed = await applyLibrary(reply.lib);
+    if (reply.make) env.makeChanged(await setJobs(reply.make));
 
     const localPdfs = new Set((await kvKeys('pdf:')).map((k) => k.slice(4)));
     const remotePdfs = new Set(reply.pdfs);
@@ -240,6 +244,7 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
     }
     const parts = [sent && `${sent}개 보냄`, got && `${got}개 받음`, qa.got && `질문 답 ${qa.got}개`].filter(Boolean);
     if (!quiet || parts.length) env.toast(parts.length ? `동기화 완료 · ${parts.join(', ')}` : '동기화 완료 · 바뀐 것 없음');
+    if (makeActive()) watchMake();
     if (qa.waiting && !VIEWER) {
       if (qa.auto || qa.running) watchAnswers(base);
       else if (!quiet && qa.problem) env.toast(`답을 기다리는 질문 ${qa.waiting}개 · ${qa.problem}`, 6000);
@@ -255,30 +260,80 @@ export async function syncNow(quiet: boolean): Promise<boolean> {
   }
 }
 
-// ---------- Claude for study apps ----------
-/** One Claude call answered on the laptop (study-os "Claude에게 묻기", grading). Only at home. */
-export async function askLaptop(studyId: string, prompt: string, signal?: AbortSignal): Promise<string> {
+// ---------- asking the laptop for one thing (only at home) ----------
+/** POST JSON to the laptop; its {error} becomes the thrown message. */
+async function laptopPost<T>(path: string, body: unknown, what: string, ms: number, signal?: AbortSignal): Promise<T> {
   if (!conn) throw new Error('노트북과 연결돼 있지 않아요 (서재 → 동기화)');
   let base: string;
   try {
     base = await reach(true);
-  } catch {
-    throw new Error('Claude는 집 와이파이에서 노트북에 연결돼 있을 때만 쓸 수 있어요');
+  } catch (e) {
+    if (e instanceof SyncError && /코드/.test(e.message)) throw e;
+    throw new Error(`${what}는 집 와이파이에서 노트북에 연결돼 있을 때만 돼요`);
   }
   const headers = new Headers({ 'Content-Type': 'application/json' });
   if (conn.code) headers.set('Authorization', 'Bearer ' + conn.code);
-  const timeout = AbortSignal.timeout(300_000);
-  const r = await fetch(`${base}/api/study/${encodeURIComponent(studyId)}/ask`, {
+  const timeout = AbortSignal.timeout(ms);
+  const r = await fetch(base + path, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify(body),
     cache: 'no-store',
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  const j = (await r.json().catch(() => ({}))) as { text?: string; error?: string };
-  if (!r.ok || !j.text) throw new Error(j.error || `노트북이 답하지 못했어요 (${r.status})`);
+  const j = (await r.json().catch(() => ({}))) as T & { error?: string };
+  if (!r.ok) throw new Error(j.error || `노트북이 거절했어요 (${r.status})`);
+  return j;
+}
+
+/** One Claude call answered on the laptop (study-os "Claude에게 묻기", grading). */
+export async function askLaptop(studyId: string, prompt: string, signal?: AbortSignal): Promise<string> {
+  const j = await laptopPost<{ text?: string }>(`/api/study/${encodeURIComponent(studyId)}/ask`, { prompt }, 'Claude', 300_000, signal);
+  if (!j.text) throw new Error('노트북이 답하지 못했어요');
   return j.text;
 }
+
+/** Ask the laptop to make a week's study material. */
+export async function requestMake(courseId: string, week: string): Promise<Job> {
+  const j = await laptopPost<{ job: Job; jobs: Job[] }>('/api/make', { courseId, week }, '학습자료 만들기', 20_000);
+  env.makeChanged(await setJobs(j.jobs));
+  watchMake();
+  return j.job;
+}
+
+/** The laptop's latest job list (for a progress dialog); quietly nothing away from home. */
+export async function refreshJobs(): Promise<void> {
+  if (!conn) return;
+  const base = await reach(true);
+  const { jobs } = (await (await call(base, '/api/make', {}, 5000)).json()) as { jobs: Job[] };
+  const finished = await setJobs(jobs);
+  env.makeChanged(finished);
+  if (finished.some((j) => j.status === 'done')) syncNow(true);
+}
+
+/** While the laptop works on a job: look every minute; a finished one brings the new app with a sync. */
+let makeTimer: ReturnType<typeof setTimeout> | null = null;
+function watchMake() {
+  if (makeTimer) clearTimeout(makeTimer);
+  makeTimer = setTimeout(async () => {
+    makeTimer = null;
+    if (!conn || !makeActive()) return;
+    if (busy || document.visibilityState !== 'visible') return watchMake();
+    try {
+      const base = await reach(true);
+      const { jobs } = (await (await call(base, '/api/make', {}, 10_000)).json()) as { jobs: Job[] };
+      const finished = await setJobs(jobs);
+      env.makeChanged(finished);
+      if (finished.some((j) => j.status === 'done')) await syncNow(true);
+    } catch {
+      /* away from home: look again later */
+    }
+    if (makeActive()) watchMake();
+  }, 60_000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && makeActive() && !makeTimer) watchMake();
+});
 
 // ---------- answers ----------
 async function pullAnswers(base: string): Promise<QaReply['qa'] & { got: number }> {

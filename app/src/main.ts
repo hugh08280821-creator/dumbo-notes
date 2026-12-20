@@ -37,6 +37,7 @@ import {
   lib,
   libraryVisible,
   loadLibrary,
+  makeHooks,
   mountLibrary,
   openDrawer,
   refreshLibrary,
@@ -50,8 +51,9 @@ import { VIEWER } from './mode';
 import { closePalette, HL_PRESETS, openPalette, PEN_PRESETS } from './palette';
 import { kvDel, kvGet, kvSet, requestPersistence } from './store';
 import { lendClaude, studyMeta, studyReady, studyUrl } from './study';
-import { askLaptop, setupSync, syncNow } from './sync';
-import { askText, closeMenu, openMenu } from './ui';
+import { jobFor, jobLabel, loadJobs, type Job } from './make';
+import { askLaptop, refreshJobs, requestMake, setupSync, syncNow } from './sync';
+import { askText, closeMenu, confirmBox, infoBox, openMenu, type MenuItem } from './ui';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -824,23 +826,126 @@ function closeStudy(back = true) {
   else goLibrary();
 }
 
-/** Toolbar book: the study app of the active lecture's course, at that week's unit. */
+/** Toolbar book: the study app of the active lecture's course, and making that week's material. */
 function updateStudyButton() {
   const b = $('btn-study');
   const c = courseById(activeViewer?.item.courseId ?? null);
-  b.hidden = !c?.study && !studyPane;
+  b.hidden = !studyPane && !c?.study && !(c && canMake(c.id));
   b.classList.toggle('on', !!studyPane);
-  b.title = studyPane ? '학습앱 닫기' : '이 강의 주차의 학습앱 열기 (study-os)';
+  b.title = studyPane ? '학습앱 닫기' : '학습앱 · 학습자료 만들기';
+}
+
+async function openStudyAt(studyId: string, week: string) {
+  const unit = ((await studyMeta(studyId))?.weeks ?? {})[week];
+  openStudy(studyId, unit ? `/u/${encodeURIComponent(unit)}` : '');
 }
 
 async function toggleStudy() {
   if (studyPane) return closeStudy();
   const item = activeViewer?.item;
   const c = courseById(item?.courseId ?? null);
-  if (!item || !c?.study) return;
-  const weeks = (await studyMeta(c.study))?.weeks ?? {};
-  const unit = weeks[itemWeek(item)];
-  openStudy(c.study, unit ? `/u/${encodeURIComponent(unit)}` : '');
+  if (!item || !c) return;
+  const week = itemWeek(item);
+  const items: MenuItem[] = [];
+  if (c.study) items.push({ label: `학습앱 열기 · ${week}`, fn: () => openStudyAt(c.study!, week) });
+  if (canMake(c.id)) {
+    const job = jobFor(c.id, week);
+    if (job) items.push({ label: `${week} ${jobLabel(job)}`, fn: () => showJob(job) });
+    if (!job || job.status === 'done' || job.status === 'failed')
+      items.push({ label: `${week} 학습자료 ${job ? '다시 ' : ''}만들기`, fn: () => startMake(c.id, week) });
+  }
+  if (items.length === 1 && c.study) return items[0].fn();
+  openMenu($('btn-study'), items, c.name);
+}
+
+// ---------- 「학습자료 만들기」: the laptop runs Claude Code on a week (make.ts, server/make.ts) ----------
+/** Courses with a folder on the laptop (not an app that lives inside study-os, like last semester's). */
+const canMake = (courseId: string) => !!courseById(courseId) && !courseId.startsWith('so-');
+
+async function startMake(courseId: string, week: string) {
+  const c = courseById(courseId);
+  if (!c) return;
+  const fresh = !c.study;
+  const ok = await confirmBox(
+    `${c.name} ${week} 학습자료 만들기`,
+    (fresh ? '이 과목은 학습앱이 아직 없어서 새로 만든 뒤 반영해요. ' : '') +
+      `노트북이 Claude Code로 ${week}(와 밀린 주차)의 슬라이드·필기·자료를 학습앱에 반영해요. ` +
+      '15~40분쯤 걸리고 Claude 사용량을 써요. 끝나면 집 와이파이에서 알아서 받아요.',
+    '만들기',
+  );
+  if (!ok) return;
+  try {
+    const j = await requestMake(courseId, week);
+    toast(j.status === 'queued' ? `${week} 학습자료 만들기를 노트북에 맡겼어요` : `${week} 학습자료 ${jobLabel(j)}`, 4000);
+  } catch (e) {
+    toast((e as Error).message, 6000);
+  }
+}
+
+async function showJob(j: Job) {
+  if (j.status === 'queued' || j.status === 'running') {
+    await refreshJobs().catch(() => null); // where it is now, if the laptop is reachable
+    j = jobFor(j.courseId, j.week) ?? j;
+  }
+  const body = document.createElement('div');
+  const c = courseById(j.courseId);
+  const mins = (a?: number, b?: number) => Math.max(1, Math.round(((b ?? Date.now()) - (a ?? j.created)) / 60_000));
+  const actions: { key: string; label: string; primary?: boolean }[] = [];
+  if (j.status === 'done') {
+    body.innerHTML = renderMarkdown(j.report || '보고가 비어 있어요.');
+    const m = document.createElement('p');
+    m.className = 'muted';
+    m.textContent = `${mins(j.started, j.finished)}분 걸림 · 도구 ${j.steps ?? 0}번`;
+    body.append(m);
+    if (c?.study) actions.push({ key: 'open', label: '학습앱 열기', primary: true });
+    actions.push({ key: 'again', label: '다시 만들기' });
+  } else if (j.status === 'failed') {
+    const e = document.createElement('p');
+    e.className = 'err';
+    e.textContent = j.error || '알 수 없는 오류';
+    body.append(e);
+    actions.push({ key: 'again', label: '다시 만들기', primary: true });
+  } else {
+    const p = document.createElement('p');
+    p.textContent =
+      j.status === 'queued'
+        ? '노트북이 앞의 작업을 끝내면 시작해요.'
+        : `${j.doing ?? '시작하는 중'} · ${mins(j.started)}분째 · 도구 ${j.steps ?? 0}번`;
+    const m = document.createElement('p');
+    m.className = 'muted';
+    m.textContent = '노트북을 켜 두세요. 끝나면 집 와이파이에서 새 학습앱을 알아서 받아요.';
+    body.append(p, m);
+  }
+  actions.push({ key: 'close', label: '닫기' });
+  const r = await infoBox(`${j.course} ${j.week} 학습자료`, body, actions);
+  if (r === 'open' && c?.study) openStudyAt(c.study, j.week);
+  else if (r === 'again') startMake(j.courseId, j.week);
+}
+
+makeHooks.label = (courseId, week) => {
+  if (!canMake(courseId)) return null;
+  const j = jobFor(courseId, week);
+  return j ? jobLabel(j) : '학습자료 만들기';
+};
+makeHooks.busy = (courseId, week) => {
+  const s = jobFor(courseId, week)?.status;
+  return s === 'queued' || s === 'running';
+};
+makeHooks.open = (courseId, week) => {
+  const j = jobFor(courseId, week);
+  if (j) showJob(j);
+  else startMake(courseId, week);
+};
+
+function makeChanged(finished: Job[]) {
+  if (libraryVisible()) refreshLibrary();
+  for (const j of finished)
+    toast(
+      j.status === 'done'
+        ? `${j.course} ${j.week} 학습자료를 만들었어요 · 서재 주차 줄에서 보고 보기`
+        : `${j.course} ${j.week} 학습자료 만들기 실패 · 서재 주차 줄에서 보기`,
+      6000,
+    );
 }
 window.addEventListener('resize', layoutPanes);
 
@@ -2912,6 +3017,7 @@ async function boot() {
     if (VIEWER) await saveLibrary(); // everything comes from the laptop's folders
     else await migrate();
   }
+  await loadJobs().catch(() => null);
   setupSync({
     beforeSync: saveAll,
     openFps: () => new Set(viewers.map((v) => v.item.fp)),
@@ -2929,6 +3035,7 @@ async function boot() {
     },
     toast,
     answersChanged,
+    makeChanged,
     studyChanged: (grew, apps) => {
       // The app keeps its log in memory: reload it so it sees the merged one (and new files).
       if (studyPane && (apps || grew.includes(studyPane.id))) studyPane.frame.contentWindow?.location.reload();

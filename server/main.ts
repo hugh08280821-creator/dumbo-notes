@@ -12,10 +12,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureCerts, type ServerCert } from './certs.ts';
-import { lanAddresses, loadConfig, log, saveConfig } from './config.ts';
+import { HOME, lanAddresses, loadConfig, log, saveConfig } from './config.ts';
 import type { InkDoc } from './flatten.ts';
 import { answersIndex, pending, prepare, QA, readAnswers, writeAnswer } from './qa.ts';
 import { Store, type Lib } from './store.ts';
+import { Maker } from './make.ts';
 import { Study, type LogEvent } from './study.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -40,6 +41,8 @@ if (argRoot > 0) {
 await store.load();
 const qa = new QA(store);
 const study = new Study(config.studyOs);
+const maker = new Maker(store, config.studyOs);
+maker.onDone = () => study.refresh(); // the app was rebuilt: the next sync sends the new files
 
 // ---------- PDF facts (same fingerprint as pdf.js in the app) ----------
 const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -231,6 +234,17 @@ function studySection() {
   return `<h2>학습앱</h2><div class="card">아이패드가 동기화할 때 받아 두고, 서재의 과목 「학습앱」이나 필기 화면의 책 버튼으로 열어요. 「Claude에게 질문」과 채점은 집 와이파이에서만 돼요.<ul>${rows}</ul></div>`;
 }
 
+function makeSection() {
+  const jobs = maker.jobs.slice(-6).reverse();
+  if (!jobs.length) return '';
+  const state = (j: (typeof jobs)[number]) =>
+    j.status === 'queued' ? '대기 중' : j.status === 'running' ? `만드는 중 · ${esc(j.doing ?? '')} · 도구 ${j.steps ?? 0}번` : j.status === 'done' ? '만듦' : `실패 · ${esc(j.error ?? '')}`;
+  const rows = jobs
+    .map((j) => `<li>${esc(j.course)} ${esc(j.week)} <span class="muted">· ${state(j)} · ${esc(new Date(j.created).toLocaleString('ko-KR'))}</span></li>`)
+    .join('');
+  return `<h2>학습자료 만들기</h2><div class="card">아이패드 서재의 주차 줄이나 필기 화면 책 버튼에서 맡긴 작업이에요. 기록: <code>${esc(path.join(HOME, 'make'))}</code><ul>${rows}</ul></div>`;
+}
+
 function setupPage(req: http.IncomingMessage) {
   const host = (req.headers.host ?? '').replace(/:\d+$/, '');
   const addrs = syncAddresses(host);
@@ -246,6 +260,7 @@ function setupPage(req: http.IncomingMessage) {
 <a class="btn" href="/dumbo-notes/">노트북에서 필기 보기</a>
 ${qaSection()}
 ${studySection()}
+${makeSection()}
 ${othersSection()}
 <h2>아이패드 · 아이폰 연결 (처음 한 번)</h2>
 <div class="card"><ol>
@@ -276,6 +291,17 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   const sm = url.pathname.match(/^\/api\/study\/([^/]+)\/(manifest|log|ask|f)(?:\/(.+))?$/);
   if (sm) return studyApi(req, res, decodeURIComponent(sm[1]), sm[2], sm[3] ? decodeURIComponent(sm[3]) : '');
   if (url.pathname === '/api/study' && req.method === 'GET') return send(res, 200, { apps: study.list() });
+  if (url.pathname === '/api/make') {
+    if (req.method === 'GET') return send(res, 200, { jobs: await maker.list() });
+    if (req.method === 'POST') {
+      const b = JSON.parse((await body(req)).toString('utf8') || '{}') as { courseId?: string; week?: string };
+      try {
+        return send(res, 200, { job: await maker.request(String(b.courseId ?? ''), String(b.week ?? '')), jobs: await maker.list() });
+      } catch (e) {
+        return send(res, 400, { error: (e as Error).message });
+      }
+    }
+  }
   const m = url.pathname.match(/^\/api\/(\w+)(?:\/([^/]+))?$/);
   if (!m) return send(res, 404, { error: 'not found' });
   const [, what, rawId] = m;
@@ -303,7 +329,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     });
     qa.kick();
     const answers = answersIndex(out.lib.items.map((i) => i.fp));
-    return send(res, 200, { ...out, answers, qa: await qa.refresh() });
+    return send(res, 200, { ...out, answers, qa: await qa.refresh(), make: await maker.list() });
   }
 
   if (what === 'qa' && method === 'GET') {
@@ -535,5 +561,7 @@ const listen = (srv: http.Server, port: number, what: string) =>
 await listen(httpServer, config.httpPort, '연결 안내·노트북 보기 (http)');
 await listen(httpsServer, config.httpsPort, '동기화 (https)');
 qa.kick(15_000); // questions left from before a restart
+void maker.list(); // the laptop page shows them
+setTimeout(() => maker.kick(), 20_000); // a job the last run did not finish
 log('데이터 폴더:', store.root);
 log(`노트북에서 열기: http://localhost:${config.httpPort}`);

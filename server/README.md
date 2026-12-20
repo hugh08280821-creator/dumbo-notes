@@ -61,3 +61,12 @@ study-os(기본 `바탕화면\3-2\study-os`, 다르면 `~/.dumbo-notes/config.js
 - 학습 기록은 동기화 때 `~/.dumbo-notes/study/<과목 id>.json`과 합쳐요.
 - 「Claude에게 질문」·채점은 집 와이파이에서 노트북의 Claude Code로 답해요(질문 답과 같은 로그인).
 
+## 학습자료 만들기
+
+아이패드 서재의 주차 줄(또는 필기 화면 책 버튼)에서 「학습자료 만들기」를 누르면, 이 노트북이 그 과목 폴더에서 Claude Code를 돌려
+study-os의 "이번주 반영해줘"를 해요(학습앱이 없는 과목은 먼저 만들어요). 주차 폴더의 `(필기).pdf`가 필기 자료로 들어가요.
+
+- Claude Code 기본 모델, `--permission-mode auto`(노트북에서 직접 할 때와 같은 자동 모드). 한 번에 하나씩, 15~40분쯤.
+- 기록과 Claude 출력: `~/.dumbo-notes/make/` (`jobs.json`, `<작업 id>/stream.jsonl`).
+- 끝나면 아이패드가 집 와이파이에서 새 학습앱을 받고, 주차 줄에서 보고를 볼 수 있어요.
+

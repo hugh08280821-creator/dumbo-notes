@@ -878,7 +878,10 @@ body.viewer #tools, body.viewer #tool-options, body.viewer .tb-center .sep,
 body.viewer #btn-undo, body.viewer #btn-redo, body.viewer #btn-page, body.viewer #btn-finger,
 body.viewer .lib-import, body.viewer .lib-more, body.viewer .card-more, body.viewer .nav-more,
 body.viewer .nav-add, body.viewer .drawer-import { display: none !important; }
-.lib-week { grid-column: 1 / -1; font-weight: 700; font-size: 14px; color: #4a4a4f; padding: 10px 2px 0; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
+.lib-week { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; min-height: 34px; font-weight: 700; font-size: 14px; color: #4a4a4f; padding: 10px 2px 0; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
+.lib-week > span { flex: 1; }
+.lib-make { border: 1px solid var(--line); background: #fff; color: var(--accent); border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 12.5px; font-weight: 600; margin-bottom: 4px; }
+.lib-make.busy { color: #8a5a00; background: #fff7e6; border-color: #f3d9a4; }
 .lib-week:first-child { padding-top: 0; }
 
 /* ---------- answers to questions (M3) ---------- */
@@ -1043,3 +1046,11 @@ body.study-only #btn-page,
 body.study-only #btn-questions,
 body.study-only #btn-split,
 body.study-only #btn-finger { display: none; }
+
+/* ---------- 학습자료 만들기 report ---------- */
+.dlg.dlg-wide { width: min(640px, calc(100vw - 32px)); }
+.dlg-body { max-height: min(60vh, 560px); overflow: auto; font-size: 14.5px; line-height: 1.6; color: #2a2a30; margin-bottom: 8px; }
+.dlg-body h4 { margin: 12px 0 4px; font-size: 15px; }
+.dlg-body ul, .dlg-body ol { margin: 4px 0 8px; padding-left: 20px; }
+.dlg-body .muted { color: #77777d; font-size: 13px; }
+.dlg-body .err { color: #b42318; white-space: pre-wrap; }

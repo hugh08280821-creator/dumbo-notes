@@ -119,7 +119,7 @@ export class Store {
   private semester(id: string) {
     return this.st.lib.semesters.find((s) => s.id === id);
   }
-  private course(id: string | null) {
+  course(id: string | null) {
     return id ? this.st.lib.courses.find((c) => c.id === id) : undefined;
   }
   private semDir(s: Semester) {

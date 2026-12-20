@@ -230,6 +230,12 @@ q<HTMLButtonElement>('.lib-cancel').onclick = () => opts?.onCancel?.();
 
 // ---------- sync button (the work is in sync.ts) ----------
 export const syncHooks = { sync: () => {}, settings: () => {} };
+/** 「학습자료 만들기」 on a week row (main.ts fills these in). */
+export const makeHooks = {
+  label: (_courseId: string, _week: string): string | null => null, // null: no button for this course
+  busy: (_courseId: string, _week: string) => false,
+  open: (_courseId: string, _week: string) => {},
+};
 q<HTMLButtonElement>('.lib-sync').onclick = () => syncHooks.sync();
 q<HTMLButtonElement>('.lib-link').onclick = () => syncHooks.settings();
 export function setSyncStatus(busy: boolean, link: string) {
@@ -370,7 +376,18 @@ function render() {
     for (const w of weeks) {
       const h = document.createElement('div');
       h.className = 'lib-week';
-      h.textContent = w;
+      const name = document.createElement('span');
+      name.textContent = w;
+      h.append(name);
+      const label = opts?.mode === 'browse' ? makeHooks.label(sel.id, w) : null;
+      if (label) {
+        const b = document.createElement('button');
+        b.className = 'lib-make' + (makeHooks.busy(sel.id, w) ? ' busy' : '');
+        b.textContent = label;
+        const courseId = sel.id;
+        b.onclick = () => makeHooks.open(courseId, w);
+        h.append(b);
+      }
       grid.append(h);
       for (const item of items.filter((i) => itemWeek(i) === w)) grid.append(card(item, false));
     }

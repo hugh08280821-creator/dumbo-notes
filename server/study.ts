@@ -86,6 +86,10 @@ export class Study {
   }
 
   private cached: { t: number; apps: StudyApp[] } | null = null;
+  /** Forget the list (an app was just built). */
+  refresh() {
+    this.cached = null;
+  }
   /** The built apps (walking every file takes a few hundred ms: a sync asks twice, so keep it a moment). */
   list(): StudyApp[] {
     if (this.cached && Date.now() - this.cached.t < 20_000) return this.cached.apps;

@@ -138,6 +138,27 @@ export async function confirmBox(title: string, message: string, ok = '확인', 
   return r === 'ok';
 }
 
+/** A dialog that shows something (a report) with a row of buttons; resolves with the chosen key. */
+export function infoBox(title: string, body: HTMLElement, actions: { key: string; label: string; primary?: boolean }[]): Promise<string | null> {
+  return dialog((d, done) => {
+    d.classList.add('dlg-wide');
+    const h = document.createElement('h2');
+    h.textContent = title;
+    body.classList.add('dlg-body');
+    const row = document.createElement('div');
+    row.className = 'dlg-buttons';
+    for (const a of actions) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = a.label;
+      if (a.primary) b.className = 'primary';
+      b.onclick = () => done(a.key);
+      row.append(b);
+    }
+    d.append(h, body, row);
+  });
+}
+
 export interface Field {
   label: string;
   value?: string;

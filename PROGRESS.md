@@ -1,6 +1,6 @@
 # 진행 상황
 
-## 현재 단계: study-os 연계 ①②③ 완료 (2026-12-20). 학습앱이 Dumbo 안에서 열림 (노트북에서 시험 완료, 아이패드 확인 대기). 다음은 「이번 주 학습자료 만들기」 버튼
+## 현재 단계: study-os 연계 ①②③ + 「학습자료 만들기」 버튼 완료 (2026-12-20). 노트북에서 시험 완료(가짜 Claude로 흐름 확인), 아이패드 확인 대기
 
 - 주소: https://hugh08280821-creator.github.io/dumbo-notes/
 - 저장소: https://github.com/hugh08280821-creator/dumbo-notes (공개, 코드만)
@@ -128,6 +128,18 @@
        PDF 두 개 나란히일 땐 하나만 남김. 다시 열면 보던 곳으로(dn-session.study)
      - Claude: `window.dumboClaude.use('sample')` → POST /ask. 집 밖이면 "집 와이파이에서만" 오류. 시험: 질문 창에서 DTFT/DFT 질문 → 약 5~20초에 답(수식 렌더)
      - 시험 서버에서 5과목 모두 받기 약 13초(localhost). 아이패드 와이파이에선 처음 한 번 236MB라 몇 분 걸릴 수 있음
+     - 브라우저가 Cache Storage를 지웠는데 기록만 남은 경우(iPad 공간 부족) → index.html 없으면 기록을 지우고 다음 동기화에서 전부 다시 받음
+   - **④ 「학습자료 만들기」 버튼 완료 (2026-12-20)** — 결정: 서재 주차 줄 + 필기 화면 책 버튼 메뉴, 범위 = 누른 주차 + 밀린 주차,
+     넣을 것 = 내 필기((필기).pdf) + 아이패드로 안 보낸 PDF(주차 폴더 전체를 ingest가 읽음), 학습앱 없는 과목은 새로 만들기,
+     끝나면 보고 + 자동 받기, 모델 = Claude Code 기본, 권한 = 직접 할 때와 같게(`--permission-mode auto`)
+     - 서버 server/make.ts: 작업 줄 하나씩. POST /api/make {courseId, week}, GET /api/make, 동기화 응답에 make. 기록 `~/.dumbo-notes/make/jobs.json`(끝난 것 30개),
+       작업 폴더 `make/<id>/`(stream.jsonl, shots/). 실행: 과목 폴더에서 `claude -p --output-format stream-json --verbose --permission-mode auto --add-dir <SO> --add-dir <작업 폴더>`,
+       study-os 스킬로 "<주차> 반영해줘" + Dumbo 안내(필기 PDF, 묻지 말기, 마지막 메시지 = 한국어 보고). 2시간 넘으면 중단. 서버가 꺼지면 다음 시작 때 다시
+       시작 전 그 주차 강의들의 (필기).pdf를 최신으로. 진행: 도구 호출 수 + "읽는 중 · 파일" 같은 한 줄. 끝나면 학습앱 목록 캐시 비움 → 다음 동기화에 새 앱
+     - so- 과목(study-os 안에 사는 3-2 과목)은 노트북 과목 폴더가 없어서 버튼 없음
+     - 앱 app/src/make.ts + sync.ts requestMake/refreshJobs/watchMake(진행 중이면 1분마다, 끝나면 조용히 동기화해서 새 앱 받기), 확인 창, 보고 창(마크다운), 실패 시 다시 만들기
+     - 시험: DUMBO_CLAUDE에 .mjs 가짜 Claude를 주면 node로 실행 → 성공·실패·진행 표시·보고·노트북 페이지 「학습자료 만들기」 칸 확인.
+       진짜 Claude로는 플래그만 확인(auto 모드, 기본 모델 claude-opus-5-5). 진짜 한 주 반영은 아직 안 돌려 봄
 3. (나중에, 사용자가 꺼낼 때) 필기 중 실시간 질문 — 2026-12-18 논의, 보류
    - 쓰는 장소(강의실/노트북 지참 여부/집)는 아직 미정
    - 순서 합의: 먼저 「Claude 앱으로 보내기」(질문 영역 사진+메모를 공유 창으로 Claude iOS 앱에 넘김, 추가 비용 없음)
