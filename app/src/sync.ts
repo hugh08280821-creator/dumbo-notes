@@ -17,6 +17,7 @@ interface Conn {
   url: string; // https://<laptop>:8765
   code: string;
   alts?: string[]; // other addresses of the same laptop (learned from the server)
+  known?: string[]; // every address that has answered, newest first (home, school, …)
   last?: number; // last successful sync
 }
 interface SyncReply {
@@ -114,7 +115,10 @@ async function connectDialog() {
   const url = normalizeUrl(r[0]);
   const code = normalizeCode(r[1]);
   if (!url || !code) return env.toast('주소와 연결 코드를 모두 넣어 주세요');
-  conn = { url, code, last: conn?.url === url ? conn.last : undefined };
+  // Same laptop (same code): keep the addresses it had, so home still works after adding school.
+  const same = conn?.code === code;
+  const known = same ? [...new Set([conn!.url, ...(conn!.known ?? [])])].filter((u) => u !== url) : [];
+  conn = { url, code, known, alts: same ? conn!.alts : undefined, last: conn?.url === url ? conn.last : undefined };
   saveConn();
   showStatus();
   await syncNow(false);
@@ -131,21 +135,39 @@ async function call(base: string, path: string, init: RequestInit = {}, timeout 
   return res;
 }
 
-/** The first address of the laptop that answers. */
+const KNOWN_MAX = 12;
+
+/**
+ * The laptop's address here. Every address that ever answered is tried at once (the laptop gets a
+ * different one at home and at school), with the ones it reports now and its .local name.
+ */
 async function reach(quiet: boolean): Promise<string> {
-  const urls = [conn!.url, ...(conn!.alts ?? []).filter((u) => u !== conn!.url)];
-  for (const u of urls) {
-    try {
-      const hello = (await (await call(u, '/api/hello', {}, quiet ? 2500 : 6000)).json()) as { addresses?: string[] };
-      if (!VIEWER && hello.addresses?.length) conn!.alts = hello.addresses;
-      return u;
-    } catch (e) {
-      if (e instanceof SyncError) throw e;
-    }
+  const c = conn!;
+  const urls = [...new Set([c.url, ...(c.known ?? []), ...(c.alts ?? [])])];
+  const ms = quiet ? 2500 : 6000;
+  let won: { url: string; addresses?: string[] };
+  try {
+    won = await Promise.any(
+      urls.map(async (url) => {
+        const hello = (await (await call(url, '/api/hello', {}, ms)).json()) as { addresses?: string[] };
+        return { url, addresses: hello.addresses };
+      }),
+    );
+  } catch (e) {
+    // A wrong code says so; anything else means no address answered.
+    const wrong = (e as AggregateError).errors?.find((x) => x instanceof SyncError);
+    if (wrong) throw wrong;
+    throw new SyncError(
+      '노트북에 연결하지 못했어요. 같은 와이파이인지, 노트북 서버가 켜져 있는지, 인증서를 설치하고 신뢰로 켰는지 확인하세요.',
+    );
   }
-  throw new SyncError(
-    '노트북에 연결하지 못했어요. 같은 와이파이인지, 노트북 서버가 켜져 있는지, 인증서를 설치하고 신뢰로 켰는지 확인하세요.',
-  );
+  if (!VIEWER) {
+    if (won.addresses?.length) c.alts = won.addresses;
+    c.known = [won.url, ...(c.known ?? []).filter((u) => u !== won.url)].slice(0, KNOWN_MAX);
+    c.url = won.url;
+    saveConn();
+  }
+  return won.url;
 }
 
 // ---------- one sync ----------
