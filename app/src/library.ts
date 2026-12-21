@@ -203,6 +203,7 @@ root.innerHTML = `
       <button class="lib-link" title="노트북 연결"></button>
       <button class="tb-btn text lib-sync" title="노트북과 동기화"><span class="sync-ico"></span><span class="sync-label">동기화</span></button>
     </div>
+    <div class="lib-ver"><span class="ver-label"></span><button class="ver-btn">업데이트</button></div>
   </aside>
   <div class="lib-main">
     <header class="lib-head">
@@ -256,6 +257,26 @@ export const makeHooks = {
   open: (_courseId: string, _week: string) => {},
 };
 q<HTMLButtonElement>('.lib-sync').onclick = () => syncHooks.sync();
+
+// ---------- app version and 「업데이트」 (main.ts does the work) ----------
+export const updateHooks = { check: async () => {} };
+q<HTMLSpanElement>('.ver-label').textContent = `버전 ${__BUILD__}`;
+const verBtn = q<HTMLButtonElement>('.ver-btn');
+verBtn.onclick = async () => {
+  verBtn.disabled = true;
+  verBtn.textContent = '확인 중…';
+  try {
+    await updateHooks.check();
+  } finally {
+    verBtn.disabled = false;
+    setUpdateReady(verBtn.classList.contains('ready'));
+  }
+};
+/** A new version is downloaded and waiting: the button says so. */
+export function setUpdateReady(ready: boolean) {
+  verBtn.classList.toggle('ready', ready);
+  verBtn.textContent = ready ? '새 버전 적용' : '업데이트';
+}
 q<HTMLButtonElement>('.lib-link').onclick = () => syncHooks.settings();
 export function setSyncStatus(busy: boolean, link: string) {
   root.classList.toggle('syncing', busy);

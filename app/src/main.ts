@@ -44,7 +44,9 @@ import {
   saveLibrary,
   semesterName,
   setThumb,
+  setUpdateReady,
   showLibrary,
+  updateHooks,
   type Item,
 } from './library';
 import { VIEWER } from './mode';
@@ -3024,11 +3026,13 @@ function setupOffline() {
     .register('./sw.js')
     .then((reg) => {
       swReg = reg;
+      if (reg.waiting) setUpdateReady(true);
       if (reg.waiting && libraryVisible()) applyUpdate();
       reg.addEventListener('updatefound', () => {
         const w = reg.installing;
         w?.addEventListener('statechange', () => {
           if (w.state === 'installed' && navigator.serviceWorker.controller) {
+            setUpdateReady(true);
             toast('새 버전을 받았어요 · 서재로 가거나 앱을 다시 열면 적용돼요', 4000);
             if (libraryVisible()) applyUpdate();
           }
@@ -3040,6 +3044,35 @@ function setupOffline() {
     if (document.visibilityState === 'visible') swReg?.update().catch(() => {});
   });
 }
+
+/** The library's 「업데이트」: look for a new version now and switch to it at once. */
+updateHooks.check = async () => {
+  const reg = swReg;
+  if (!reg) return toast(VIEWER ? '노트북 화면은 늘 최신이에요' : `버전 ${__BUILD__}`);
+  if (!reg.waiting) {
+    try {
+      await reg.update();
+    } catch {
+      return toast('인터넷에 연결되면 새 버전을 확인할 수 있어요', 4000);
+    }
+    // Wait for a found version to finish downloading (the whole app, a few MB).
+    const w = reg.installing;
+    if (w)
+      await new Promise<void>((done) => {
+        const t = setTimeout(done, 60_000);
+        w.addEventListener('statechange', () => {
+          if (w.state === 'installed' || w.state === 'redundant') {
+            clearTimeout(t);
+            done();
+          }
+        });
+      });
+  }
+  if (!reg.waiting) return toast(`최신 버전이에요 · ${__BUILD__}`);
+  setUpdateReady(true);
+  toast('새 버전으로 바꿔요…');
+  await applyUpdate();
+};
 
 async function boot() {
   renderToolbar();

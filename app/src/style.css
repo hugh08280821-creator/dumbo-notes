@@ -461,10 +461,10 @@ body.in-library #app { visibility: hidden; }
   background: #fff;
   border-right: 1px solid var(--line);
   padding: calc(env(safe-area-inset-top) + 14px) 10px calc(env(safe-area-inset-bottom) + 14px) max(10px, env(safe-area-inset-left));
-  overflow-y: auto;
+  overflow: hidden; /* the course list scrolls; tabs, sync and version stay in view */
 }
 .lib-brand { font-weight: 800; font-size: 17px; padding: 2px 10px 14px; letter-spacing: -0.01em; }
-.lib-nav { display: flex; flex-direction: column; gap: 1px; }
+.lib-nav { display: flex; flex-direction: column; gap: 1px; flex: 1; min-height: 0; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
 .nav-item {
   display: flex;
   align-items: center;
@@ -555,10 +555,10 @@ body.in-library #app { visibility: hidden; }
 .card-more:active, .nav-more:active { background: #e9e9ee; }
 @media (max-width: 760px) {
   .library { flex-direction: column; }
-  .lib-side { width: auto; flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line); padding: calc(env(safe-area-inset-top) + 8px) 10px 8px; overflow-x: auto; overflow-y: hidden; }
+  .lib-side { width: auto; flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line); padding: calc(env(safe-area-inset-top) + 8px) 10px 8px; overflow: hidden; align-items: center; }
   .lib-brand { display: none; }
   .nav-sem span { white-space: nowrap; }
-  .lib-nav { flex-direction: row; align-items: center; }
+  .lib-nav { flex-direction: row; align-items: center; min-width: 0; overflow-x: auto; overflow-y: hidden; }
   .nav-sem { margin: 0 0 0 6px; padding: 0; }
   .nav-item, .nav-add { white-space: nowrap; }
   .nav-add.sem { margin: 0; }
@@ -941,10 +941,17 @@ body.in-library #app { visibility: hidden; }
   background: none;
 }
 .lib-link:hover { background: #f3f3f6; }
+.lib-ver { display: flex; align-items: center; gap: 6px; padding: 2px 10px 0; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.lib-ver .ver-label { flex: 1; white-space: nowrap; }
+.ver-btn { color: var(--accent); font-size: 12px; font-weight: 600; padding: 4px 8px; border-radius: 7px; white-space: nowrap; }
+.ver-btn:active { background: var(--accent-soft); }
+.ver-btn:disabled { color: var(--muted); }
+.ver-btn.ready { background: var(--accent); color: #fff; }
 @media (max-width: 760px) {
   .lib-foot { margin: 0 0 0 auto; padding: 0 0 0 10px; flex: none; }
   .lib-foot .lib-link { flex: none; padding: 6px 8px; }
   .lib-foot .lib-sync { height: 32px; }
+  .lib-ver { flex: none; padding: 0 0 0 4px; }
 }
 .dlg-label { display: block; font-size: 13px; color: var(--muted); margin-top: 10px; }
 .dlg-label input { margin-top: 4px; }
