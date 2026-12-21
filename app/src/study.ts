@@ -169,3 +169,57 @@ export function lendClaude(ask: (prompt: string, signal?: AbortSignal) => Promis
     use: async (name: string) => (name === 'sample' ? sample : null),
   };
 }
+
+// ---------- the 학습앱 tab of the library ----------
+export interface StudyCard {
+  title: string;
+  short: string;
+  color: string;
+  term: string;
+  read: number; // sections read
+  sections: number;
+  exam: { label: string; days: number } | null; // the next one
+}
+
+/** What a card in the 학습앱 tab shows, from the app's own course.json and this device's learning log. */
+export async function studyCard(id: string): Promise<StudyCard | null> {
+  let course: {
+    title?: string | Record<string, string>;
+    short?: string;
+    color?: string;
+    term?: string;
+    counts?: { sections?: number };
+    exams?: { label: string; date: string }[];
+  };
+  try {
+    const url = fileUrl(id, 'data/course.json');
+    const r = VIEWER ? await fetch(url) : await (await caches.open(cacheName(id))).match(url);
+    if (!r?.ok) return null;
+    course = await r.json();
+  } catch {
+    return null;
+  }
+  const title = typeof course.title === 'string' ? course.title : (course.title?.ko ?? Object.values(course.title ?? {})[0] ?? id);
+  const read = new Set<string>();
+  try {
+    for (const ev of JSON.parse(localStorage.getItem(`study-os:${id}:log`) || '[]') as { i: string; e: string }[])
+      if (ev.e === 'read' && ev.i.startsWith('s:')) read.add(ev.i);
+  } catch {
+    /* no log yet */
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const exam = (course.exams ?? [])
+    .map((e) => ({ label: e.label, days: Math.round((new Date(e.date + 'T00:00:00').getTime() - today.getTime()) / 86400000) }))
+    .filter((e) => Number.isFinite(e.days) && e.days >= 0)
+    .sort((a, b) => a.days - b.days)[0];
+  return {
+    title,
+    short: course.short ?? '',
+    color: course.color ?? '',
+    term: course.term ?? '',
+    read: read.size,
+    sections: course.counts?.sections ?? 0,
+    exam: exam ?? null,
+  };
+}

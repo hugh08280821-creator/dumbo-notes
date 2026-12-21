@@ -566,6 +566,72 @@ body.in-library #app { visibility: hidden; }
   .lib-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
 }
 
+/* ---------- library tabs: 서재 | 학습앱 ---------- */
+.lib-tabs {
+  display: flex;
+  gap: 2px;
+  margin: 0 0 14px;
+  padding: 3px;
+  border-radius: 11px;
+  background: #ececf0;
+  flex: none;
+}
+.lib-tabs[hidden] { display: none; }
+.lib-tabs button {
+  flex: 1;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.lib-tabs button.on { background: #fff; color: var(--ink, #1c1c22); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
+.library.apps .lib-nav,
+.library.apps .lib-note,
+.library.apps .lib-import { display: none; }
+.library.apps .lib-grid { grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
+.app-card {
+  --app: var(--accent);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 16px 16px 14px 20px;
+  border-radius: 14px;
+  background: #fff;
+  text-align: left;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 4px 14px rgba(0, 0, 0, 0.05);
+}
+.app-card::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 6px; background: var(--app); }
+.app-card:active { transform: scale(0.985); }
+.app-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.app-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--app) 13%, #fff);
+  color: var(--app);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.app-term { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.app-title { font-size: 17px; font-weight: 750; letter-spacing: -0.01em; line-height: 1.3; }
+.app-course { color: var(--muted); font-size: 12.5px; }
+.app-course[hidden] { display: none; }
+.app-bar { height: 5px; margin-top: 10px; border-radius: 3px; background: #eeeef2; overflow: hidden; }
+.app-bar i { display: block; height: 100%; width: 0; background: var(--app); border-radius: 3px; }
+.app-meta { color: var(--muted); font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.app-card.missing { opacity: 0.6; }
+.app-card.missing .app-meta { color: #b25e00; }
+@media (max-width: 760px) {
+  .lib-tabs { margin: 0 8px 0 0; }
+  .lib-tabs button { min-height: 30px; padding: 0 12px; }
+}
+
 /* ---------- library drawer (over an open document) ---------- */
 .drawer { position: fixed; inset: 0; z-index: 45; }
 .drawer[hidden] { display: none; }

@@ -7,6 +7,7 @@ import { Doc, renderRegion } from './doc';
 import { newId } from './ink';
 import { VIEWER } from './mode';
 import { kvDel, kvGet, kvSet } from './store';
+import { studyCard, studyReady } from './study';
 import { askText, confirmBox, openMenu, type MenuItem } from './ui';
 import { byWeek, defaultStart, weekName, weekNo } from './weeks';
 
@@ -168,6 +169,8 @@ function thumbUrl(item: Item): Promise<string | null> {
 // ---------- screen ----------
 type Sel = { kind: 'recent' } | { kind: 'unfiled' } | { kind: 'course'; id: string };
 let sel: Sel = JSON.parse(localStorage.getItem('dn-lib-sel') || '{"kind":"recent"}');
+// The two halves of the library: lecture PDFs and notes (서재), and the study-os apps (학습앱).
+let tab: 'lib' | 'apps' = localStorage.getItem('dn-lib-tab') === 'apps' ? 'apps' : 'lib';
 const setSel = (s: Sel) => {
   sel = s;
   localStorage.setItem('dn-lib-sel', JSON.stringify(s));
@@ -191,6 +194,10 @@ root.hidden = true;
 root.innerHTML = `
   <aside class="lib-side">
     <div class="lib-brand">Dumbo Notes</div>
+    <div class="lib-tabs" role="tablist" hidden>
+      <button role="tab" data-tab="lib">서재</button>
+      <button role="tab" data-tab="apps">학습앱</button>
+    </div>
     <nav class="lib-nav"></nav>
     <button class="lib-link" title="노트북 연결"></button>
   </aside>
@@ -230,6 +237,13 @@ fileInput.onchange = () => {
   if (files.length) importTo?.(files, currentCourseId());
 };
 q<HTMLButtonElement>('.lib-cancel').onclick = () => opts?.onCancel?.();
+for (const b of root.querySelectorAll<HTMLButtonElement>('.lib-tabs button'))
+  b.onclick = () => {
+    tab = b.dataset.tab === 'apps' ? 'apps' : 'lib';
+    localStorage.setItem('dn-lib-tab', tab);
+    grid.scrollTop = 0;
+    render();
+  };
 
 // ---------- sync button (the work is in sync.ts) ----------
 export const syncHooks = { sync: () => {}, settings: () => {} };
@@ -286,6 +300,17 @@ function navButton(label: string, count: number | null, on: boolean, onClick: ()
 
 function render() {
   if (sel.kind === 'course' && !courseById(sel.id)) sel = { kind: 'recent' };
+  // Tabs only once there is a study app, and never while picking a document.
+  const hasApps = lib.courses.some((c) => c.study);
+  const apps = hasApps && tab === 'apps' && opts?.mode !== 'pick';
+  q<HTMLDivElement>('.lib-tabs').hidden = !hasApps || opts?.mode === 'pick';
+  for (const b of root.querySelectorAll<HTMLButtonElement>('.lib-tabs button')) {
+    const on = b.dataset.tab === (apps ? 'apps' : 'lib');
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  root.classList.toggle('apps', apps);
+  if (apps) return renderApps();
   // sidebar
   nav.replaceChildren();
   nav.append(
@@ -397,6 +422,67 @@ function render() {
     return;
   }
   for (const item of items) grid.append(card(item, sel.kind === 'recent'));
+}
+
+let appsRender = 0;
+/** The 학습앱 tab: every course's study app as a card, grouped by semester like the 서재 side. */
+function renderApps() {
+  const run = ++appsRender;
+  nav.replaceChildren();
+  q<HTMLButtonElement>('.lib-study').hidden = true;
+  q<HTMLButtonElement>('.lib-more').hidden = true;
+  const courses = lib.courses.filter((c) => c.study);
+  q<HTMLHeadingElement>('.lib-title').textContent = '학습앱';
+  q<HTMLDivElement>('.lib-sub').textContent = `${courses.length}개 · 과목마다 노트북에서 만든 study-os 학습앱`;
+  grid.replaceChildren();
+  const sems = lib.semesters.slice().sort((a, b) => b.name.localeCompare(a.name, 'ko', { numeric: true }));
+  for (const s of sems) {
+    const here = courses.filter((c) => c.semesterId === s.id).sort(byName);
+    if (!here.length) continue;
+    const h = document.createElement('div');
+    h.className = 'lib-week';
+    h.append(Object.assign(document.createElement('span'), { textContent: s.name }));
+    grid.append(h);
+    for (const c of here) grid.append(appCard(c, run));
+  }
+}
+
+function appCard(c: Course, run: number) {
+  const id = c.study!;
+  const el = document.createElement('button');
+  el.className = 'app-card';
+  el.innerHTML = `
+    <div class="app-top"><span class="app-badge"></span><span class="app-term"></span></div>
+    <div class="app-title"></div>
+    <div class="app-course"></div>
+    <div class="app-bar"><i></i></div>
+    <div class="app-meta"></div>`;
+  const $ = <T extends HTMLElement>(s: string) => el.querySelector(s) as T;
+  $('.app-title').textContent = c.name;
+  $('.app-course').textContent = c.name;
+  $('.app-badge').textContent = c.name.slice(0, 4);
+  el.onclick = () => opts?.onStudy?.(id);
+  (async () => {
+    const [ready, info] = await Promise.all([studyReady(id), studyCard(id)]);
+    if (run !== appsRender) return;
+    if (info) {
+      if (info.color) el.style.setProperty('--app', info.color);
+      $('.app-title').textContent = info.title;
+      if (info.short) $('.app-badge').textContent = info.short;
+      $('.app-term').textContent = info.term;
+      $('.app-course').hidden = info.title === c.name;
+      const pct = info.sections ? Math.round((info.read / info.sections) * 100) : 0;
+      $<HTMLElement>('.app-bar i').style.width = `${pct}%`;
+      const parts = [`${pct}% 읽음`];
+      if (info.exam) parts.push(`${info.exam.days === 0 ? 'D-DAY' : 'D-' + info.exam.days} ${info.exam.label}`);
+      $('.app-meta').textContent = parts.join(' · ');
+    }
+    if (!ready) {
+      el.classList.add('missing');
+      $('.app-meta').textContent = '아직 이 기기에 없어요 · 집에서 동기화하면 받아요';
+    }
+  })();
+  return el;
 }
 
 function card(item: Item, showPath: boolean) {
