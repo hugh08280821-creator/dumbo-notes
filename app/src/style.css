@@ -924,8 +924,15 @@ body.in-library #app { visibility: hidden; }
 .library.syncing .sync-ico { animation: spin 1s linear infinite; }
 .lib-sync:disabled { opacity: 0.75; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* Laptop status and the sync button together at the bottom of the sidebar (top row when narrow). */
+.lib-foot { margin-top: auto; display: flex; align-items: center; gap: 6px; padding-top: 10px; }
+.lib-foot .lib-sync { flex: none; height: 36px; padding: 0 12px; }
 .lib-link {
-  margin-top: auto;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: left;
   padding: 10px;
   border-radius: 10px;
@@ -934,6 +941,11 @@ body.in-library #app { visibility: hidden; }
   background: none;
 }
 .lib-link:hover { background: #f3f3f6; }
+@media (max-width: 760px) {
+  .lib-foot { margin: 0 0 0 auto; padding: 0 0 0 10px; flex: none; }
+  .lib-foot .lib-link { flex: none; padding: 6px 8px; }
+  .lib-foot .lib-sync { height: 32px; }
+}
 .dlg-label { display: block; font-size: 13px; color: var(--muted); margin-top: 10px; }
 .dlg-label input { margin-top: 4px; }
 .dlg-help { font-size: 13px; color: #4a4a4f; background: #f6f6f8; border-radius: 10px; padding: 8px 12px; margin-bottom: 4px; }

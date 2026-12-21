@@ -199,7 +199,10 @@ root.innerHTML = `
       <button role="tab" data-tab="apps">학습앱</button>
     </div>
     <nav class="lib-nav"></nav>
-    <button class="lib-link" title="노트북 연결"></button>
+    <div class="lib-foot">
+      <button class="lib-link" title="노트북 연결"></button>
+      <button class="tb-btn text lib-sync" title="노트북과 동기화"><span class="sync-ico"></span><span class="sync-label">동기화</span></button>
+    </div>
   </aside>
   <div class="lib-main">
     <header class="lib-head">
@@ -207,7 +210,6 @@ root.innerHTML = `
       <div class="lib-titles"><h1 class="lib-title"></h1><div class="lib-sub"></div></div>
       <button class="tb-btn icon lib-more" title="과목 관리">⋯</button>
       <button class="tb-btn text lib-study" title="이 과목의 study-os 학습앱" hidden>학습앱</button>
-      <button class="tb-btn text lib-sync" title="노트북과 동기화"><span class="sync-ico"></span><span class="sync-label">동기화</span></button>
       <button class="tb-btn text lib-note" title="빈 노트 만들기">새 노트</button>
       <button class="tb-btn text lib-import">PDF 가져오기</button>
     </header>
